@@ -4172,4 +4172,22 @@ lines can name `herdr_detect`. status.json stays schema 2: `plan_end`
 (null on every live profile, none sets `plan_ends`/`plan_renews`) and
 `windows[].read_at` are added, nothing removed or renamed.
 
-Deploy: (lead fills in)
+Deploy: 2026-12-02 05:50 +0800, main `e11ff61e`, built with symbols
+(`target-sym`), `rm` + `cp` + `kickstart -k` of `com.clauth.daemon` and
+`com.clauth.proxy`. Rollback kit `~/clauth-ups27-rollback-20261202-055051`
+(previous binary, config copies, no credentials). Observed after the
+restart: daemon and proxy up on the new binary (matching sha256),
+status.json schema 2 with `last_error` null and `binary_replaced` false;
+key diff against the pre-deploy file adds `profiles[].plan_end` and
+`windows[].read_at` and removes nothing (`last_switch` is null after a
+restart, as after UPS-26); `profiles.toml`, `codex-profiles.toml`,
+`base-env.json` and `settings-retention.json` byte-identical; the
+operator's `model`, `CLAUDE_CODE_SUBAGENT_MODEL`, its `_FORCE` and
+`cleanupPeriodDays` unchanged; `clauth doctor` 9 checks, 0 failing. No real
+switch has run on this build yet, so the model keys' survival is shown by
+the sandbox run above, not by a live switch; the inert
+`keep_unset_models = true` line stays in the live `profiles.toml` until one
+has (it also keeps a binary-only rollback safe). `ax-backup` already read
+tier `Free` with no windows before the deploy (its reset read answers 403):
+a plan state, not a sync effect. Upstream PRs #180, #187 and #188 all
+merged (2026-11-30, 11-18, 11-17); the fork has no open upstream PR.
