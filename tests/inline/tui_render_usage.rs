@@ -53,6 +53,7 @@ fn usage_stat_prints_a_rounded_percentage_without_changing_its_measurement() {
         trailing: String::new(),
         note: None,
         value: None,
+        read_at: None,
     };
     let lines = stat.render(6, 20, 0);
     assert_eq!(
@@ -1303,10 +1304,15 @@ fn header_lines_plan_falls_back_to_account_tier() {
         diag: DiagFlags::default(),
         peak: None,
     };
-    let plan_row: String = header_lines(&profile, &header, 52, &ReadingsSnapshot::default())
-        .first()
-        .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
-        .unwrap_or_default();
+    let plan_row: String = header_lines(
+        &profile,
+        &header,
+        sound_frame(),
+        52,
+        &ReadingsSnapshot::default(),
+    )
+    .first()
+    .map_or_default(|l| l.spans.iter().map(|s| s.content.clone()).collect());
     let expected = crate::format::account_tier(&profile, None)
         .and_then(|t| t.display())
         .expect("a 'max' token claims a tier");
@@ -1380,10 +1386,9 @@ fn header_lines_plan_shows_a_hybrid_oauth_profiles_fetched_tier() {
         diag: DiagFlags::default(),
         peak: None,
     };
-    let plan_row: String = header_lines(&profile, &header, 52, &readings)
+    let plan_row: String = header_lines(&profile, &header, sound_frame(), 52, &readings)
         .first()
-        .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
-        .unwrap_or_default();
+        .map_or_default(|l| l.spans.iter().map(|s| s.content.clone()).collect());
     assert!(
         plan_row.contains("Claude Ultra"),
         "hybrid plan row shows its fetched tier, got {plan_row:?}"
@@ -1435,13 +1440,444 @@ fn header_lines_plan_shows_the_server_plan_name() {
         is_active: false,
         account_email: None,
     };
-    let plan_row: String = header_lines(&profile, &header, 52, &readings)
+    let plan_row: String = header_lines(&profile, &header, sound_frame(), 52, &readings)
         .first()
-        .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
-        .unwrap_or_default();
+        .map_or_default(|l| l.spans.iter().map(|s| s.content.clone()).collect());
     assert!(
         plan_row.contains("Claude Ultra Lite"),
         "the plan row shows the server's name, got {plan_row:?}"
+    );
+}
+
+/// Noon local on 2020-04-06, the `plan` row fixtures' frame clock: years
+/// before any real run.
+fn plan_now() -> i64 {
+    chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2020, 4, 6, 12, 0, 0)
+        .single()
+        .expect("an hour no clock change skips or repeats")
+        .timestamp()
+}
+
+/// The frame facts at [`plan_now`] for an account whose login is sound.
+fn sound_frame() -> PlanFrame {
+    PlanFrame {
+        now: plan_now(),
+        login_dead: false,
+    }
+}
+
+/// The Usage tab's `plan` tail at [`plan_now`] for a lone account `a` whose
+/// plan ends tomorrow while its 7d week resets two days out, with `adjust`
+/// applied to the built config: returns the `(1d)` tail's row and its last
+/// cell's foreground.
+fn plan_tail_drawn(
+    adjust: impl FnOnce(&mut crate::profile::AppConfig),
+) -> (String, ratatui::style::Color) {
+    use crate::profile::{AppConfig, AppState, ProfileName};
+    use crate::tui::app::App;
+
+    let now = plan_now();
+    let tomorrow = crate::format::local_day(now)
+        .expect("the frame clock's local day")
+        .succ_opt()
+        .expect("a next day");
+    let mut profile = crate::testutil::blank_profile(&ProfileName::from("a"));
+    profile.plan_ends = Some(tomorrow);
+    let readings = snap_with_usage(
+        ReadingsSnapshot::default(),
+        "a",
+        crate::usage::UsageInfo {
+            plan: Some(crate::usage::PlanInfo {
+                tier: crate::usage::PlanTier::Max(Some(20)),
+                subscription_status: Some("active".to_string()),
+                ..Default::default()
+            }),
+            seven_day: Some(crate::usage::UsageWindow {
+                utilization: 30.0,
+                resets_at: Some(crate::usage::epoch_secs_to_iso(now + 2 * 86_400)),
+            }),
+            ..Default::default()
+        },
+    );
+    let mut config = AppConfig {
+        state: AppState {
+            profiles: vec![ProfileName::from("a")],
+            ..AppState::default()
+        },
+        profiles: vec![profile],
+    };
+    adjust(&mut config);
+    let mut app = App::new(config);
+    app.profile_cursor.set(0);
+    let mut term =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).expect("terminal");
+    term.draw(|f| draw_usage_detail(f, f.area(), &app, &readings, &[], now))
+        .expect("draw");
+    let buf = term.backend().buffer();
+    let rows = crate::testutil::buffer_rows(buf);
+    let y = rows
+        .iter()
+        .position(|row| row.contains("(1d)"))
+        .unwrap_or_else(|| panic!("the plan tail draws: {rows:#?}")) as u16;
+    let row = &rows[usize::from(y)];
+    let at = row.find("(1d)").expect("the tail text");
+    let x = row[..at].chars().count() as u16 + "(1d)".chars().count() as u16 - 1;
+    (row.clone(), buf.cell((x, y)).expect("the tail cell").fg)
+}
+
+/// The `plan` row names the next billing day off `plan_renews` and a marked
+/// `plan_ends` in its place, `ended` once past unless a `plan_renews` later
+/// than it is set, all faint: with no 7d reading the Overview flags none of
+/// them. A row too narrow for the phrase keeps the plan name alone.
+#[test]
+fn header_lines_plan_names_the_renewal_or_the_marked_end() {
+    let _tier = crate::testutil::TierSandbox::new(crate::tui::theme::Tier::Full);
+    let mut profile = crate::testutil::blank_profile(&crate::profile::ProfileName::from("dated"));
+    let readings = snap_with_usage(
+        ReadingsSnapshot::default(),
+        "dated",
+        crate::usage::UsageInfo {
+            plan: Some(crate::usage::PlanInfo {
+                tier: crate::usage::PlanTier::Max(Some(20)),
+                subscription_status: Some("active".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    let header = HeaderState {
+        is_active: false,
+        account_email: None,
+        fetches_here: true,
+        activity: ProfileActivity::Idle,
+        next_refresh_ms: None,
+        tick: 0,
+        rate_limit_source: super::RateLimitSource::OAuth,
+        streaks: StreakCounts::default(),
+        kick_block: None,
+        queue_slot: None,
+        diag: DiagFlags::default(),
+        peak: None,
+    };
+    let row = |profile: &crate::profile::Profile, width: u16| -> Vec<Span<'static>> {
+        header_lines(profile, &header, sound_frame(), width, &readings)
+            .first()
+            .map_or_default(|l| l.spans.clone())
+    };
+    // Each case: the row's text and its last span's style.
+    let shown = |profile: &crate::profile::Profile, width: u16| {
+        let spans = row(profile, width);
+        let style = spans.last().map_or_default(|s| s.style);
+        (
+            spans.iter().map(|s| s.content.clone()).collect::<String>(),
+            style,
+        )
+    };
+    let body = crate::tui::theme::body();
+    let faint = crate::tui::theme::faint();
+    let today = chrono::NaiveDate::from_ymd_opt(2020, 4, 6).expect("the fixture's day");
+    let mut cases = vec![shown(&profile, 52)];
+    profile.plan_renews = Some(today + chrono::Duration::days(20));
+    cases.push(shown(&profile, 52));
+    profile.plan_ends = Some(today + chrono::Duration::days(10));
+    cases.push(shown(&profile, 52));
+    cases.push(shown(&profile, 24));
+    profile.plan_ends = Some(today);
+    cases.push(shown(&profile, 52));
+    profile.plan_ends = Some(today - chrono::Duration::days(1));
+    profile.plan_renews = None;
+    cases.push(shown(&profile, 52));
+    // A billing day set after the plan's marked end: the plan came back.
+    profile.plan_ends = Some(today - chrono::Duration::days(30));
+    profile.plan_renews = Some(today + chrono::Duration::days(20));
+    cases.push(shown(&profile, 52));
+    let expected = vec![
+        ("plan      Claude Ultra".to_string(), body),
+        (
+            "plan      Claude Ultra · renews apr 26 (20d)".to_string(),
+            faint,
+        ),
+        (
+            "plan      Claude Ultra · ends apr 16 (10d)".to_string(),
+            faint,
+        ),
+        ("plan      Claude Ultra".to_string(), body),
+        ("plan      Claude Ultra · ends today".to_string(), faint),
+        ("plan      Claude Ultra · ended apr 5".to_string(), faint),
+        (
+            "plan      Claude Ultra · renews apr 26 (20d)".to_string(),
+            faint,
+        ),
+    ];
+    assert_eq!(
+        cases, expected,
+        "no date; a renewal; a marked end over it; no room; ending today; \
+         ended; a renewal later than a past end"
+    );
+}
+
+/// A plan whose reading says it cannot serve, canceled or refused by its
+/// organization, shows no renewal on the `plan` row: the row reads exactly
+/// as it does with no date given.
+#[test]
+fn header_lines_plan_shows_no_renewal_for_a_plan_that_cannot_serve() {
+    let _tier = crate::testutil::TierSandbox::new(crate::tui::theme::Tier::Full);
+    let header = HeaderState {
+        is_active: false,
+        account_email: None,
+        fetches_here: true,
+        activity: ProfileActivity::Idle,
+        next_refresh_ms: None,
+        tick: 0,
+        rate_limit_source: super::RateLimitSource::OAuth,
+        streaks: StreakCounts::default(),
+        kick_block: None,
+        queue_slot: None,
+        diag: DiagFlags::default(),
+        peak: None,
+    };
+    let plan_row = |status: &str, renews: Option<chrono::NaiveDate>| -> String {
+        let mut profile =
+            crate::testutil::blank_profile(&crate::profile::ProfileName::from("dated"));
+        profile.plan_renews = renews;
+        let readings = snap_with_usage(
+            ReadingsSnapshot::default(),
+            "dated",
+            crate::usage::UsageInfo {
+                plan: Some(crate::usage::PlanInfo {
+                    tier: crate::usage::PlanTier::Max(Some(20)),
+                    subscription_status: Some(status.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        // Wide enough for `· renews dec 15, 2099 (…d)` beside the plan name.
+        header_lines(&profile, &header, sound_frame(), 80, &readings)
+            .first()
+            .map_or_default(|l| l.spans.iter().map(|s| s.content.clone()).collect())
+    };
+    let renews = chrono::NaiveDate::from_ymd_opt(2099, 12, 15);
+    assert_eq!(
+        [
+            plan_row("canceled", renews),
+            plan_row(crate::usage::ORG_REFUSED_STATUS, renews),
+        ],
+        [
+            plan_row("canceled", None),
+            plan_row(crate::usage::ORG_REFUSED_STATUS, None),
+        ],
+        "(canceled, org refused) with a billing day read as with none"
+    );
+    assert_eq!(
+        plan_row("canceled", None),
+        "plan      Claude Ultra",
+        "control: the dateless row"
+    );
+}
+
+/// The `usage auto-start in …` countdown keeps its room on the `plan` row: at
+/// 52 and 48 cells it reads whole and the plan date, which no longer fits
+/// beside it, drops; a row wide enough for both draws both, the countdown
+/// flush right past the house 3-cell gap.
+#[test]
+fn header_lines_plan_date_takes_only_the_room_the_countdown_leaves() {
+    let header = HeaderState {
+        is_active: false,
+        account_email: None,
+        fetches_here: true,
+        activity: ProfileActivity::Idle,
+        next_refresh_ms: None,
+        tick: 0,
+        rate_limit_source: super::RateLimitSource::ThirdParty,
+        streaks: StreakCounts::default(),
+        kick_block: None,
+        queue_slot: None,
+        diag: DiagFlags::default(),
+        peak: None,
+    };
+    let readings = snap_with_usage(
+        ReadingsSnapshot::default(),
+        "a",
+        crate::usage::UsageInfo {
+            five_hour: Some(crate::usage::UsageWindow {
+                utilization: 0.0,
+                resets_at: Some(crate::testutil::countdown_reset_in(8880)),
+            }),
+            ..Default::default()
+        },
+    );
+    let kick = "usage auto-start in 2h 28m";
+    let mut profile = crate::testutil::blank_profile(&crate::profile::ProfileName::from("a"));
+    profile.auto_start = true;
+    profile.plan_renews = chrono::NaiveDate::from_ymd_opt(2020, 4, 26);
+    let rows = [52, 48, 72].map(|width| {
+        header_lines(&profile, &header, sound_frame(), width, &readings)
+            .first()
+            .map_or_default(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.clone())
+                    .collect::<String>()
+            })
+    });
+    let tail = " · renews apr 26 (20d)";
+    // `plan` + the no-data dash measure 11 cells.
+    let flush = |width: usize, left: &str| {
+        format!(
+            "{left}{}{kick}",
+            " ".repeat(width - left.chars().count() - kick.chars().count())
+        )
+    };
+    let expected = [
+        flush(52, "plan      —"),
+        flush(48, "plan      —"),
+        flush(72, &format!("plan      —{tail}")),
+    ];
+    assert_eq!(rows, expected, "(52, 48, 72) cells");
+}
+
+/// The `plan` row's date reads in the warning color exactly while the
+/// Overview's plan chip flags it, faint otherwise, for a renewal and a marked
+/// end alike: a day starting before the 7d window's reset, today's included,
+/// is amber; a day starting past the reset, an end months away, a reading
+/// with no 7d window, an account whose login the Overview marks dead and a
+/// canceled plan's marked end are faint.
+#[test]
+fn header_lines_plan_tail_is_amber_exactly_while_the_overview_flags_it() {
+    let _tier = crate::testutil::TierSandbox::new(crate::tui::theme::Tier::Full);
+    let local_at = |d: u32, hour: u32| {
+        chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2020, 4, d, hour, 0, 0)
+            .single()
+            .expect("an hour no clock change skips or repeats")
+            .timestamp()
+    };
+    let day = |m: u32, d: u32| chrono::NaiveDate::from_ymd_opt(2020, m, d);
+    let week = Some(local_at(11, 18));
+    let tail = |status: &str, ends, renews, reset: Option<i64>, login_dead: bool| {
+        let mut profile =
+            crate::testutil::blank_profile(&crate::profile::ProfileName::from("dated"));
+        profile.plan_ends = ends;
+        profile.plan_renews = renews;
+        let readings = snap_with_usage(
+            ReadingsSnapshot::default(),
+            "dated",
+            crate::usage::UsageInfo {
+                plan: Some(crate::usage::PlanInfo {
+                    tier: crate::usage::PlanTier::Max(Some(20)),
+                    subscription_status: Some(status.to_string()),
+                    ..Default::default()
+                }),
+                seven_day: reset.map(|reset| crate::usage::UsageWindow {
+                    utilization: 30.0,
+                    resets_at: Some(crate::usage::epoch_secs_to_iso(reset)),
+                }),
+                ..Default::default()
+            },
+        );
+        let header = HeaderState {
+            is_active: false,
+            account_email: None,
+            fetches_here: true,
+            activity: ProfileActivity::Idle,
+            next_refresh_ms: None,
+            tick: 0,
+            rate_limit_source: super::RateLimitSource::OAuth,
+            streaks: StreakCounts::default(),
+            kick_block: None,
+            queue_slot: None,
+            diag: DiagFlags::default(),
+            peak: None,
+        };
+        let frame = PlanFrame {
+            now: plan_now(),
+            login_dead,
+        };
+        let spans = header_lines(&profile, &header, frame, 80, &readings)
+            .first()
+            .map_or_default(|l| l.spans.clone());
+        (
+            spans.last().map_or_default(|s| s.content.to_string()),
+            spans.last().map_or_default(|s| s.style),
+        )
+    };
+    let warning = crate::tui::theme::warning();
+    let faint = crate::tui::theme::faint();
+    assert_eq!(
+        [
+            tail("active", None, day(1, 9), week, false),
+            tail("active", None, day(3, 6), week, false),
+            tail("active", day(4, 10), None, week, false),
+        ],
+        [
+            (" · renews apr 9 (3d)".to_string(), warning),
+            (" · renews today".to_string(), warning),
+            (" · ends apr 10 (4d)".to_string(), warning),
+        ],
+        "(a renewal before the reset, one today, an end before the reset)"
+    );
+    assert_eq!(
+        [
+            tail("active", None, day(1, 9), Some(local_at(7, 18)), false),
+            tail("active", day(7, 5), None, week, false),
+            tail("active", day(4, 10), None, None, false),
+            tail("active", day(4, 10), None, week, true),
+            tail("canceled", day(4, 10), None, week, false),
+        ],
+        [
+            (" · renews apr 9 (3d)".to_string(), faint),
+            (" · ends jul 5 (90d)".to_string(), faint),
+            (" · ends apr 10 (4d)".to_string(), faint),
+            (" · ends apr 10 (4d)".to_string(), faint),
+            (" · ends apr 10 (4d)".to_string(), faint),
+        ],
+        "(a renewal past the reset, an end months away, no 7d reading, a dead login, \
+         a canceled plan before the reset)"
+    );
+}
+
+/// A disabled account selected in the Usage tab reads its `plan` tail faint:
+/// the chip predicate refuses the account, so a plan day before the week's
+/// reset never flags amber. The same account enabled reads the tail amber.
+#[test]
+fn draw_usage_detail_disabled_account_reads_a_faint_plan_tail() {
+    let _home = crate::testutil::HomeSandbox::new();
+    let _tier = crate::testutil::TierSandbox::new(crate::tui::theme::Tier::Full);
+    crate::testutil::register_names(&["a"]);
+    let (flagged, flagged_fg) = plan_tail_drawn(|_| {});
+    assert_eq!(
+        flagged_fg,
+        theme::warning_color(),
+        "control, enabled: the flagged tail is amber: {flagged}"
+    );
+    let (disabled, disabled_fg) = plan_tail_drawn(|c| c.profiles[0].disabled = true);
+    assert_eq!(
+        disabled_fg,
+        theme::text_faint_color(),
+        "a disabled account's tail is faint: {disabled}"
+    );
+}
+
+/// The `plan` tail's amber comes through `draw_usage_detail`'s own `PlanFrame`
+/// wire-up, not only through `header_lines`: at [`plan_now`] an account whose
+/// plan day is tomorrow and whose 7d week resets two days out draws the tail
+/// amber, and the same account with a broken login draws it faint.
+#[test]
+fn draw_usage_detail_plan_tail_follows_the_overview_flag() {
+    let _home = crate::testutil::HomeSandbox::new();
+    let _tier = crate::testutil::TierSandbox::new(crate::tui::theme::Tier::Full);
+    crate::testutil::register_names(&["a"]);
+    let (live, live_fg) = plan_tail_drawn(|_| {});
+    assert_eq!(
+        live_fg,
+        theme::warning_color(),
+        "the flagged tail is amber: {live}"
+    );
+    let (dead, dead_fg) = plan_tail_drawn(|c| c.state.auth_broken.push("a".into()));
+    assert_eq!(
+        dead_fg,
+        theme::text_faint_color(),
+        "a dead login's tail is faint: {dead}"
     );
 }
 
@@ -1478,7 +1914,13 @@ fn header_lines_plan_dashes_when_no_tier_is_known() {
         diag: DiagFlags::default(),
         peak: None,
     };
-    let lines = header_lines(&profile, &header, 52, &ReadingsSnapshot::default());
+    let lines = header_lines(
+        &profile,
+        &header,
+        sound_frame(),
+        52,
+        &ReadingsSnapshot::default(),
+    );
     let plan_line = lines.first().expect("plan row");
     let value = plan_line.spans.last().expect("plan value span");
     assert_eq!(value.content, "—", "plan value, got {:?}", plan_line.spans);
@@ -1532,7 +1974,7 @@ fn header_lines_auto_start_kick_text_reads_the_later_of_gate_and_own_reset() {
             diag: DiagFlags::default(),
             peak: None,
         };
-        header_lines(&profile, &header, 52, &readings)
+        header_lines(&profile, &header, sound_frame(), 52, &readings)
             .iter()
             .map(|l| {
                 l.spans
@@ -1658,7 +2100,7 @@ fn header_lines_kick_text_truncates_then_drops_on_tight_rows() {
         peak: None,
     };
     let row = |w: u16| {
-        header_lines(&profile, &header, w, &readings)[0]
+        header_lines(&profile, &header, sound_frame(), w, &readings)[0]
             .spans
             .iter()
             .map(|s| s.content.clone())
@@ -1708,10 +2150,15 @@ fn a_key_without_an_endpoint_renders_through_the_oauth_arm() {
         diag: DiagFlags::default(),
         peak: None,
     };
-    let plan_row: String = header_lines(&profile, &header, 52, &ReadingsSnapshot::default())
-        .first()
-        .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
-        .unwrap_or_default();
+    let plan_row: String = header_lines(
+        &profile,
+        &header,
+        sound_frame(),
+        52,
+        &ReadingsSnapshot::default(),
+    )
+    .first()
+    .map_or_default(|l| l.spans.iter().map(|s| s.content.clone()).collect());
     assert!(
         !plan_row.contains("api"),
         "a key with no endpoint has no third-party arm to head: {plan_row:?}"
@@ -1728,6 +2175,7 @@ fn a_key_without_an_endpoint_renders_through_the_oauth_arm() {
         &profile,
         52,
         &header,
+        sound_frame(),
         &app,
         &ReadingsSnapshot::default(),
         true,
@@ -1778,10 +2226,15 @@ fn header_lines_plan_keeps_api_for_api_key_profiles() {
         diag: DiagFlags::default(),
         peak: None,
     };
-    let plan_row: String = header_lines(&profile, &header, 52, &ReadingsSnapshot::default())
-        .first()
-        .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
-        .unwrap_or_default();
+    let plan_row: String = header_lines(
+        &profile,
+        &header,
+        sound_frame(),
+        52,
+        &ReadingsSnapshot::default(),
+    )
+    .first()
+    .map_or_default(|l| l.spans.iter().map(|s| s.content.clone()).collect());
     assert!(
         plan_row.contains("api"),
         "api-key plan row stays 'api', got {plan_row:?}"
@@ -1849,7 +2302,13 @@ fn status_lines_shows_canceled_from_a_prior_sessions_cached_plan() {
     // names the STATUS. Folding "canceled" into the tier is what made the JSON
     // surfaces disagree about the same account, and this is where a reader
     // would first be tempted to do it again.
-    let header_text = text(header_lines(&profile, &header, 120, &readings));
+    let header_text = text(header_lines(
+        &profile,
+        &header,
+        sound_frame(),
+        120,
+        &readings,
+    ));
     let plan_row = header_text.lines().next().expect("plan row");
     assert!(
         plan_row.contains("Claude Free") && !plan_row.contains("canceled"),
@@ -3608,8 +4067,17 @@ fn the_usage_pane_draws_the_failed_fetch_mark_from_the_streak_store() {
 
     let mut term =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("terminal");
-    term.draw(|f| draw_usage_detail(f, f.area(), &app, &app.readings_snapshot(), &[]))
-        .expect("draw");
+    term.draw(|f| {
+        draw_usage_detail(
+            f,
+            f.area(),
+            &app,
+            &app.readings_snapshot(),
+            &[],
+            now_epoch_secs(),
+        )
+    })
+    .expect("draw");
     let rows = crate::testutil::buffer_rows(term.backend().buffer());
     assert!(
         rows.iter().any(|row| row.contains("[ cached ]")),
@@ -3776,7 +4244,10 @@ fn extra_bar_dedups_against_spend_and_scales_cents() {
                 limit_resets: None,
                 open_at: None,
                 fetched_at: None,
+                five_hour_read_at: None,
+                seven_day_read_at: None,
                 no_five_hour_limit: false,
+                tapped_in_streak: false,
             },
         );
         collect_stats(
@@ -3837,7 +4308,10 @@ fn credit_stats(
             limit_resets: None,
             open_at: None,
             fetched_at: None,
+            five_hour_read_at: None,
+            seven_day_read_at: None,
             no_five_hour_limit: false,
+            tapped_in_streak: false,
         },
     );
     collect_stats(
@@ -3938,6 +4412,11 @@ fn render_usage_rows(u: crate::usage::UsageInfo) -> Vec<String> {
     render_usage_rows_with_auto_start(u, false)
 }
 
+/// [`render_usage_rows`] at another frame width, for the narrow-pane cuts.
+fn render_usage_rows_at(u: crate::usage::UsageInfo, width: u16) -> Vec<String> {
+    crate::testutil::buffer_rows(&render_usage_buffer_at(u, false, width))
+}
+
 /// [`render_usage_rows`] with the account's `auto_start` opt-in set, so the
 /// header's kick countdown is judged both ways.
 fn render_usage_rows_with_auto_start(u: crate::usage::UsageInfo, auto_start: bool) -> Vec<String> {
@@ -3947,6 +4426,15 @@ fn render_usage_rows_with_auto_start(u: crate::usage::UsageInfo, auto_start: boo
 /// [`render_usage_rows_with_auto_start`]'s frame kept as a buffer, so a test can
 /// read a cell's style as well as its glyph.
 fn render_usage_buffer(u: crate::usage::UsageInfo, auto_start: bool) -> ratatui::buffer::Buffer {
+    render_usage_buffer_at(u, auto_start, 90)
+}
+
+/// [`render_usage_buffer`] at `width`, the narrow-pane cases' frame.
+fn render_usage_buffer_at(
+    u: crate::usage::UsageInfo,
+    auto_start: bool,
+    width: u16,
+) -> ratatui::buffer::Buffer {
     use crate::profile::{AppConfig, AppState, ProfileName};
     use crate::tui::app::App;
 
@@ -3970,10 +4458,207 @@ fn render_usage_buffer(u: crate::usage::UsageInfo, auto_start: bool) -> ratatui:
         u,
     );
     let mut term =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).expect("terminal");
-    term.draw(|f| draw_usage_detail(f, f.area(), &app, &readings, &[]))
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).expect("terminal");
+    term.draw(|f| draw_usage_detail(f, f.area(), &app, &readings, &[], now_epoch_secs()))
         .expect("draw");
     term.backend().buffer().clone()
+}
+
+/// The eyebrow: a figure a status line reading dated after the poll ends its
+/// label in ` · read <age>`, after the rate and the run-dry estimate and in
+/// the status row's own age spelling; a figure the poll dated carries none; a
+/// line too narrow for the clause drops it whole, every other cell where it
+/// stood.
+#[test]
+fn an_eyebrow_ends_in_the_reads_age_only_where_a_status_line_dated_it() {
+    let row = |read_at: Option<u64>| Stat {
+        label: "5h".to_string(),
+        pct: Some(90.0),
+        amount: String::new(),
+        color: theme::body(),
+        burn_rate: Some(20.0),
+        rate_unit: "h",
+        pace_pct: None,
+        reset_secs: Some(3_600),
+        trailing: String::new(),
+        note: None,
+        value: None,
+        read_at,
+    };
+    let text = |stat: &Stat, width: u16| -> String {
+        render_stat_block(std::slice::from_ref(stat), width)[0]
+            .spans
+            .iter()
+            .map(|span| span.content.clone())
+            .collect()
+    };
+    // An hour ago, never a minute: the age buckets up to 2h, so only a test
+    // thread stalled an hour can flip a pin (an exact-width bucket would flip
+    // on a nine-minute stall).
+    let read = Some(crate::usage::now_ms() - 3_600_000);
+    assert_eq!(
+        text(&row(read), 60),
+        format!(
+            "5h · 20.0 %/h · 30m left · read 1h ago{}90%",
+            " ".repeat(19)
+        ),
+        "the clause closes the eyebrow, after the rate and the estimate"
+    );
+    assert_eq!(
+        text(&row(None), 60),
+        format!("5h · 20.0 %/h · 30m left{}90%", " ".repeat(33)),
+        "a figure the poll dated carries no clause"
+    );
+    assert_eq!(
+        text(&row(read), 43),
+        "5h · 20.0 %/h · 30m left · read 1h ago  90%",
+        "the last width that holds the clause keeps it on the eyebrow"
+    );
+    assert_eq!(
+        text(&row(read), 42),
+        text(&row(None), 42),
+        "one cell narrower and the clause drops whole: nothing else moves"
+    );
+
+    // An estimate that moved to the `%`'s line leaves the read clause on the
+    // eyebrow, where it is measured against the label and rate alone.
+    let burning = Stat {
+        label: "7d sonnet".to_string(),
+        pct: Some(37.0),
+        amount: String::new(),
+        color: theme::body(),
+        burn_rate: Some(63.4),
+        rate_unit: "d",
+        pace_pct: None,
+        reset_secs: Some(7 * 86_400 - 3_600),
+        trailing: String::new(),
+        note: None,
+        value: None,
+        read_at: read,
+    };
+    let drawn = render_stat_block(std::slice::from_ref(&burning), 36);
+    let line_text = |line: &ratatui::text::Line<'_>| -> String {
+        line.spans.iter().map(|span| span.content.clone()).collect()
+    };
+    assert_eq!(
+        (line_text(&drawn[0]), line_text(&drawn[1])),
+        (
+            "7d sonnet · 63.4 %/d · read 1h ago".to_string(),
+            format!("23h 50m left{}37%", " ".repeat(21)),
+        ),
+        "the moved estimate leaves the eyebrow's read clause beside the rate"
+    );
+}
+
+/// The pane: each bar takes its read time from its OWN window's cache-body
+/// field, so a status line reading that dated only the 5h figure leaves the
+/// 7d bar bare, and the other way round.
+#[test]
+fn the_usage_pane_dates_each_bar_by_its_own_windows_read() {
+    use crate::usage::{UsageInfo, UsageWindow};
+    let poll = 1_794_000_000_000u64;
+    let window = |pct: f64| {
+        Some(UsageWindow {
+            utilization: pct,
+            resets_at: None,
+        })
+    };
+    let body = |five_read: Option<u64>, seven_read: Option<u64>| UsageInfo {
+        five_hour: window(20.0),
+        seven_day: window(41.0),
+        fetched_at: Some(poll),
+        five_hour_read_at: five_read,
+        seven_day_read_at: seven_read,
+        ..Default::default()
+    };
+    // An hour ago, never a minute: only a stall past the age bucket flips it.
+    let tap = || Some(crate::usage::now_ms() - 3_600_000);
+    let row = |rows: &[String], label: &str| {
+        rows.iter()
+            .find(|row| row.starts_with(&format!("│ {label} ")))
+            .cloned()
+            .unwrap_or_else(|| panic!("the {label} row: {rows:?}"))
+    };
+
+    // 90-wide frame, 86-cell interior, no bar trailing: each figure's age
+    // sits before the pad that right-aligns the `%`.
+    let rows = render_usage_rows(body(tap(), None));
+    assert_eq!(
+        row(&rows, "5h"),
+        format!("│ 5h · read 1h ago{}20% │", " ".repeat(67)),
+        "the 5h bar carries its own window's read"
+    );
+    assert_eq!(
+        row(&rows, "7d"),
+        format!("│ 7d{}41% │", " ".repeat(81)),
+        "the poll dated 7d bar carries none"
+    );
+
+    let rows = render_usage_rows(body(None, tap()));
+    assert_eq!(
+        row(&rows, "7d"),
+        format!("│ 7d · read 1h ago{}41% │", " ".repeat(67)),
+        "the 7d bar carries its own window's read"
+    );
+    assert_eq!(
+        row(&rows, "5h"),
+        format!("│ 5h{}20% │", " ".repeat(81)),
+        "the poll dated 5h bar carries none"
+    );
+
+    // Too narrow for the clause: it drops whole, leaving the poll-dated
+    // control's bar byte for byte.
+    let narrow = render_usage_rows_at(body(tap(), None), 20);
+    let control = render_usage_rows_at(body(None, None), 20);
+    assert_eq!(
+        row(&narrow, "5h"),
+        format!("│ 5h{}20% │", " ".repeat(11)),
+        "a 16-cell interior drops the clause"
+    );
+    assert_eq!(
+        row(&narrow, "5h"),
+        row(&control, "5h"),
+        "the clause gives way whole; nothing else on the bar moves"
+    );
+
+    // A read stamp exactly at the poll's: the poll already dates the figure,
+    // so the equality boundary carries no second date.
+    let rows = render_usage_rows(body(Some(poll), None));
+    assert_eq!(
+        row(&rows, "5h"),
+        row(&render_usage_rows(body(None, None)), "5h"),
+        "a read equal to the poll's is the poll's own date"
+    );
+
+    // A tap-only body (no poll yet) dates its bar by the reading alone.
+    let tap_only = UsageInfo {
+        five_hour: window(20.0),
+        seven_day: window(41.0),
+        fetched_at: None,
+        five_hour_read_at: tap(),
+        ..Default::default()
+    };
+    let rows = render_usage_rows(tap_only);
+    assert_eq!(
+        row(&rows, "5h"),
+        format!("│ 5h · read 1h ago{}20% │", " ".repeat(67)),
+        "a tap-only body carries the clause with no poll to compare against"
+    );
+    assert_eq!(
+        row(&rows, "7d"),
+        format!("│ 7d{}41% │", " ".repeat(81)),
+        "the undated 7d bar stays bare"
+    );
+
+    // A stamp ahead of the clock is undated, as every published feed reads it:
+    // it proves the clock moved, not that the figure was read just now.
+    let future = crate::usage::now_ms() + 60_000;
+    let rows = render_usage_rows(body(Some(future), None));
+    assert_eq!(
+        row(&rows, "5h"),
+        row(&render_usage_rows(body(None, None)), "5h"),
+        "a future stamp carries no clause"
+    );
 }
 
 /// A plan with no 5h limit keeps its 5h row — the value names the plan in the
@@ -4124,7 +4809,7 @@ fn a_plan_with_no_five_hour_limit_takes_no_burn_rate() {
     );
     let mut term =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).expect("terminal");
-    term.draw(|f| draw_usage_detail(f, f.area(), &app, &readings, &[]))
+    term.draw(|f| draw_usage_detail(f, f.area(), &app, &readings, &[], now_epoch_secs()))
         .expect("draw");
     let rows = crate::testutil::buffer_rows(term.backend().buffer());
     let at = rows
@@ -4182,7 +4867,7 @@ fn the_usage_tab_sizes_the_queue_without_a_plan_that_has_no_five_hour_limit() {
     let rows_of = |readings: &ReadingsSnapshot| -> Vec<String> {
         let mut term =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).expect("terminal");
-        term.draw(|f| draw_usage_detail(f, f.area(), &app, readings, &[]))
+        term.draw(|f| draw_usage_detail(f, f.area(), &app, readings, &[], now_epoch_secs()))
             .expect("draw");
         crate::testutil::buffer_rows(term.backend().buffer())
     };
@@ -4301,7 +4986,7 @@ fn a_hybrid_plan_with_no_five_hour_limit_is_judged_off_its_oauth_entry() {
         app.profile_cursor.set(cursor);
         let mut term =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).expect("terminal");
-        term.draw(|f| draw_usage_detail(f, f.area(), &app, &readings, &[]))
+        term.draw(|f| draw_usage_detail(f, f.area(), &app, &readings, &[], now_epoch_secs()))
             .expect("draw");
         crate::testutil::buffer_rows(term.backend().buffer())
     };
@@ -5155,6 +5840,7 @@ fn usage_header_names_the_linked_account() {
     let with = text(&header_lines(
         &profile,
         &header(Some("x@computelabs.ai")),
+        sound_frame(),
         60,
         &readings,
     ));
@@ -5170,7 +5856,13 @@ fn usage_header_names_the_linked_account() {
         "account sits between plan and status: {with:?}"
     );
 
-    let without = text(&header_lines(&profile, &header(None), 60, &readings));
+    let without = text(&header_lines(
+        &profile,
+        &header(None),
+        sound_frame(),
+        60,
+        &readings,
+    ));
     assert!(
         !without.iter().any(|l| l.starts_with("account")),
         "no cached email → no account row: {without:?}"
@@ -5274,10 +5966,16 @@ fn header_lines_pricing_row_only_with_windows() {
             next_flip: Some((false, 60)),
         }),
     };
-    let rows: Vec<String> = header_lines(&profile, &base, 60, &ReadingsSnapshot::default())
-        .iter()
-        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-        .collect();
+    let rows: Vec<String> = header_lines(
+        &profile,
+        &base,
+        sound_frame(),
+        60,
+        &ReadingsSnapshot::default(),
+    )
+    .iter()
+    .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+    .collect();
     assert!(
         rows.iter().any(|r| r.contains("pricing")),
         "windowed profile gets the row: {rows:?}"
@@ -5287,10 +5985,16 @@ fn header_lines_pricing_row_only_with_windows() {
     assert!(idx == 1, "second header row, under plan: {rows:?}");
 
     let flat = HeaderState { peak: None, ..base };
-    let rows: Vec<String> = header_lines(&profile, &flat, 60, &ReadingsSnapshot::default())
-        .iter()
-        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-        .collect();
+    let rows: Vec<String> = header_lines(
+        &profile,
+        &flat,
+        sound_frame(),
+        60,
+        &ReadingsSnapshot::default(),
+    )
+    .iter()
+    .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+    .collect();
     assert!(
         !rows.iter().any(|r| r.contains("pricing")),
         "flat pricing renders no row: {rows:?}"
@@ -5617,8 +6321,17 @@ fn a_stuck_third_party_row_renders_the_pill_ordinal_and_hint() {
 
     let mut term =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).expect("terminal");
-    term.draw(|f| draw_usage_detail(f, f.area(), &app, &app.readings_snapshot(), &[]))
-        .expect("draw");
+    term.draw(|f| {
+        draw_usage_detail(
+            f,
+            f.area(),
+            &app,
+            &app.readings_snapshot(),
+            &[],
+            now_epoch_secs(),
+        )
+    })
+    .expect("draw");
     let rows = crate::testutil::buffer_rows(term.backend().buffer());
 
     let fetch_row = rows
@@ -5671,8 +6384,17 @@ fn the_key_rejection_fix_copy_survives_a_narrow_usage_pane() {
 
     let mut term =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(45, 24)).expect("terminal");
-    term.draw(|f| draw_usage_detail(f, f.area(), &app, &app.readings_snapshot(), &[]))
-        .expect("draw");
+    term.draw(|f| {
+        draw_usage_detail(
+            f,
+            f.area(),
+            &app,
+            &app.readings_snapshot(),
+            &[],
+            now_epoch_secs(),
+        )
+    })
+    .expect("draw");
     let rows = crate::testutil::buffer_rows(term.backend().buffer());
 
     assert!(
@@ -5716,8 +6438,17 @@ fn the_oauth_no_login_fix_copy_survives_a_narrow_usage_pane() {
 
     let mut term =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(45, 24)).expect("terminal");
-    term.draw(|f| draw_usage_detail(f, f.area(), &app, &app.readings_snapshot(), &[]))
-        .expect("draw");
+    term.draw(|f| {
+        draw_usage_detail(
+            f,
+            f.area(),
+            &app,
+            &app.readings_snapshot(),
+            &[],
+            now_epoch_secs(),
+        )
+    })
+    .expect("draw");
     let rows = crate::testutil::buffer_rows(term.backend().buffer());
 
     // Border `│` + 1 block-padding cell + the 2-cell indent = 3 leading cells.
@@ -5786,8 +6517,17 @@ fn the_best_effort_report_footer_survives_a_narrow_usage_pane() {
 
     let mut term =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(45, 24)).expect("terminal");
-    term.draw(|f| draw_usage_detail(f, f.area(), &app, &app.readings_snapshot(), &[]))
-        .expect("draw");
+    term.draw(|f| {
+        draw_usage_detail(
+            f,
+            f.area(),
+            &app,
+            &app.readings_snapshot(),
+            &[],
+            now_epoch_secs(),
+        )
+    })
+    .expect("draw");
     let rows = crate::testutil::buffer_rows(term.backend().buffer());
 
     assert!(
@@ -6199,6 +6939,7 @@ fn the_eyebrow_percent_drops_to_its_own_line_when_narrow() {
         trailing: String::new(),
         note: None,
         value: None,
+        read_at: None,
     };
     let lines = stat.render(8, 20, 5);
     let texts: Vec<String> = lines
@@ -6233,6 +6974,7 @@ fn a_row_without_a_rate_keeps_its_whole_label_beside_a_burning_row() {
         trailing: String::new(),
         note: None,
         value: None,
+        read_at: None,
     };
     let idle = Stat {
         label: "7d sonnet".to_string(),
@@ -6246,6 +6988,7 @@ fn a_row_without_a_rate_keeps_its_whole_label_beside_a_burning_row() {
         trailing: String::new(),
         note: None,
         value: None,
+        read_at: None,
     };
     let stats = [burning, idle];
     for (width, expected) in [
@@ -6310,6 +7053,7 @@ fn a_run_dry_estimate_past_the_reset_is_not_drawn() {
         trailing: String::new(),
         note: None,
         value: None,
+        read_at: None,
     };
     for (width, expected) in [
         (
@@ -6355,6 +7099,7 @@ fn a_run_dry_estimate_without_a_reset_stamp_is_not_drawn() {
         trailing: String::new(),
         note: None,
         value: None,
+        read_at: None,
     };
     let drawn: Vec<String> = render_stat_block(std::slice::from_ref(&stat), 30)
         .iter()
@@ -6390,6 +7135,7 @@ fn a_label_beside_a_rate_section_leaving_under_three_cells_stays_inside_the_row(
             trailing: String::new(),
             note: None,
             value: None,
+            read_at: None,
         };
         let lines = stat.render(10, 30, 0);
         for line in &lines {
@@ -6421,6 +7167,7 @@ fn a_label_never_runs_into_the_amount_column() {
         trailing: String::new(),
         note: None,
         value: None,
+        read_at: None,
     };
     let rows = |width: u16| -> Vec<String> {
         render_stat_block(std::slice::from_ref(&stat), width)
@@ -6476,6 +7223,7 @@ fn a_row_without_an_amount_keeps_its_percent_beside_an_amount_column() {
         trailing: String::new(),
         note: None,
         value: None,
+        read_at: None,
     };
     let stats = [
         row("5h", 12.0, "", Some(30.0)),
@@ -6525,6 +7273,7 @@ fn a_warning_row_moves_its_estimate_to_the_percent_line_before_cutting_its_name(
         trailing: String::new(),
         note: None,
         value: None,
+        read_at: None,
     };
     let rows = |width: u16| render_stat_block(std::slice::from_ref(&stat), width);
     let text = |line: &ratatui::text::Line<'_>| -> String {
@@ -6587,6 +7336,7 @@ fn a_warning_row_beside_an_amount_column_moves_its_estimate_and_keeps_its_name()
         trailing: String::new(),
         note: None,
         value: None,
+        read_at: None,
     };
     let metered = Stat {
         label: "mcp tools".to_string(),
@@ -6600,6 +7350,7 @@ fn a_warning_row_beside_an_amount_column_moves_its_estimate_and_keeps_its_name()
         trailing: String::new(),
         note: None,
         value: None,
+        read_at: None,
     };
     let stats = [warning, metered];
     for width in [24u16, 27, 30, 31] {
@@ -6636,6 +7387,7 @@ fn a_one_cell_shorter_amount_keeps_its_percent_on_its_line() {
         trailing: String::new(),
         note: None,
         value: None,
+        read_at: None,
     };
     let stats = [
         row("5h", 12.0, "25 / 1000", Some(30.0)),
@@ -6668,6 +7420,7 @@ fn a_moved_estimate_filling_the_row_exactly_stays_moved() {
         trailing: String::new(),
         note: None,
         value: None,
+        read_at: None,
     };
     let texts: Vec<String> = render_stat_block(std::slice::from_ref(&stat), 28)
         .iter()
@@ -8025,8 +8778,17 @@ fn a_keyless_proxy_account_holding_a_pair_names_its_login_in_the_empty_body() {
         app.profile_cursor.set(0);
         let mut term =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("terminal");
-        term.draw(|f| draw_usage_detail(f, f.area(), &app, &app.readings_snapshot(), &[]))
-            .expect("draw");
+        term.draw(|f| {
+            draw_usage_detail(
+                f,
+                f.area(),
+                &app,
+                &app.readings_snapshot(),
+                &[],
+                now_epoch_secs(),
+            )
+        })
+        .expect("draw");
         crate::testutil::buffer_rows(term.backend().buffer())
     };
     let proxy_row = format!(
@@ -8116,8 +8878,17 @@ fn usage_detail_rows(profile: crate::profile::Profile, width: u16) -> Vec<String
     app.profile_cursor.set(0);
     let mut term =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).expect("terminal");
-    term.draw(|f| draw_usage_detail(f, f.area(), &app, &app.readings_snapshot(), &[]))
-        .expect("draw");
+    term.draw(|f| {
+        draw_usage_detail(
+            f,
+            f.area(),
+            &app,
+            &app.readings_snapshot(),
+            &[],
+            now_epoch_secs(),
+        )
+    })
+    .expect("draw");
     crate::testutil::buffer_rows(term.backend().buffer())
 }
 

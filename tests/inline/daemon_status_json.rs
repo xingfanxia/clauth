@@ -163,6 +163,8 @@ fn build_status_top_level_shape_and_active() {
             "next_refresh_at",
             // Fork-only, additive: the plan has no 5-hour limit.
             "no_five_hour_limit",
+            // Additive: when the plan ends or renews, `null` when unknown.
+            "plan_end",
             "provider",
             "rolling_token",
             "spend",
@@ -1931,7 +1933,10 @@ fn published_entries_deserialize_into_the_typed_contract() {
         .map(|k| k.as_str())
         .collect();
     win_keys.sort_unstable();
-    assert_eq!(win_keys, ["label", "resets_at", "utilization_pct"]);
+    assert_eq!(
+        win_keys,
+        ["label", "read_at", "resets_at", "utilization_pct"]
+    );
 }
 
 /// The typed entry carries its long-window PRESENCE label in-memory (`7d`, else
@@ -2744,11 +2749,13 @@ fn status_body_matches_legacy_json_bytes() {
                         label: "5h".to_string(),
                         utilization_pct: 42.123456789,
                         resets_at: Some("2026-09-13T05:00:00Z".to_string()),
+                        read_at: Some("2026-09-12T23:59:00Z".to_string()),
                     },
                     Window {
                         label: "7d".to_string(),
                         utilization_pct: 13.123456789,
                         resets_at: None,
+                        read_at: None,
                     },
                 ],
                 long_window_label: Some("7d"),
@@ -2772,6 +2779,10 @@ fn status_body_matches_legacy_json_bytes() {
                 limit_resets: Some(3),
                 limit_resets_read_at: Some("2026-09-12T23:40:00+00:00".to_string()),
                 disabled: false,
+                plan_end: Some(PlanEndEntry {
+                    kind: "renews".to_string(),
+                    date: "2026-10-15".to_string(),
+                }),
             },
             ProfileEntry {
                 name: "all-none".into(),
@@ -2808,6 +2819,7 @@ fn status_body_matches_legacy_json_bytes() {
                 limit_resets: None,
                 limit_resets_read_at: None,
                 disabled: false,
+                plan_end: None,
             },
             ProfileEntry {
                 name: "null-stamp".into(),
@@ -2848,6 +2860,7 @@ fn status_body_matches_legacy_json_bytes() {
                 limit_resets: None,
                 limit_resets_read_at: None,
                 disabled: false,
+                plan_end: None,
             },
         ],
     };
@@ -2872,13 +2885,14 @@ fn status_body_matches_legacy_json_bytes() {
         r#""bell_threshold":92.345678901,"fallback":{"position":1,"threshold":92.345678901,"#,
         r#""armed":true,"last_resort":true,"check_weekly":false,"check_scoped":true,"#,
         r#""weekly_threshold":88.765432109},"#,
-        r#""windows":[{"label":"5h","utilization_pct":42.123456789,"resets_at":"2026-09-13T05:00:00Z"},"#,
-        r#"{"label":"7d","utilization_pct":13.123456789,"resets_at":null}],"#,
+        r#""windows":[{"label":"5h","utilization_pct":42.123456789,"resets_at":"2026-09-13T05:00:00Z","read_at":"2026-09-12T23:59:00Z"},"#,
+        r#"{"label":"7d","utilization_pct":13.123456789,"resets_at":null,"read_at":null}],"#,
         r#""third_party":{"available":true},"account_email":"work@example.com","#,
         r#""codex_snapshot_at":null,"codex_rate_limit_reached":null,"codex_reset_credits":null,"codex_plan_until":null,"#,
         r#""codex_plan_until_estimated":false,"spend":{"enabled":true,"percent":62.0},"#,
         r#""extra_usage":{"enabled":true,"percent":12.428},"credit_capped":false,"no_five_hour_limit":false,"limit_resets":3,"#,
-        r#""limit_resets_read_at":"2026-09-12T23:40:00+00:00","disabled":false},"#,
+        r#""limit_resets_read_at":"2026-09-12T23:40:00+00:00","disabled":false,"#,
+        r#""plan_end":{"kind":"renews","date":"2026-10-15"}},"#,
         r#"{"name":"all-none","active":false,"rolling_token":false,"provider":"anthropic","#,
         r#""base_url":null,"tier":null,"harness":"claude","has_live_session":false,"auth_status":"ok","#,
         r#""fetch_status":null,"stale":false,"fetched_at":null,"next_refresh_at":null,"#,
@@ -2886,7 +2900,7 @@ fn status_body_matches_legacy_json_bytes() {
         r#""windows":[],"third_party":null,"account_email":null,"#,
         r#""codex_snapshot_at":null,"codex_rate_limit_reached":null,"codex_reset_credits":null,"codex_plan_until":null,"#,
         r#""codex_plan_until_estimated":false,"spend":null,"extra_usage":null,"credit_capped":false,"no_five_hour_limit":false,"limit_resets":null,"#,
-        r#""limit_resets_read_at":null,"disabled":false},"#,
+        r#""limit_resets_read_at":null,"disabled":false,"plan_end":null},"#,
         r#"{"name":"null-stamp","active":false,"rolling_token":false,"provider":"anthropic","#,
         r#""base_url":null,"tier":null,"harness":"codex","has_live_session":false,"auth_status":"ok","#,
         r#""fetch_status":null,"stale":false,"fetched_at":null,"next_refresh_at":null,"#,
@@ -2896,7 +2910,7 @@ fn status_body_matches_legacy_json_bytes() {
         r#""codex_rate_limit_reached":"rate_limit_reached","codex_reset_credits":1,"#,
         r#""codex_plan_until":"2026-10-21T12:06:00+00:00","codex_plan_until_estimated":false,"spend":null,"#,
         r#""extra_usage":null,"credit_capped":false,"no_five_hour_limit":false,"limit_resets":null,"#,
-        r#""limit_resets_read_at":null,"disabled":false}]}"#,
+        r#""limit_resets_read_at":null,"disabled":false,"plan_end":null}]}"#,
     );
     assert_eq!(serde_json::to_string(&body).unwrap(), expected);
 
@@ -3502,9 +3516,11 @@ fn status_schema_agrees_with_the_serialized_body() {
 
     // One OAuth profile in the fallback chain and the auto-start queue, a
     // second chain member, and a third-party profile, with caches written
-    // through the crate's real writers so `windows` is non-empty.
+    // through the crate's real writers so `windows` is non-empty. The first
+    // carries a billing day, so the walk reaches `PlanEndEntry`.
     let mut oauth = oauth_profile("schema-oauth");
     oauth.auto_start = true;
+    oauth.plan_renews = chrono::NaiveDate::from_ymd_opt(2099, 12, 15);
     save_profile(&oauth).unwrap();
 
     let mut chain = oauth_profile("schema-chain");
@@ -3606,6 +3622,10 @@ fn status_schema_agrees_with_the_serialized_body() {
     assert!(
         body.profiles.iter().any(|e| !e.windows.is_empty()),
         "fixture never populates a window"
+    );
+    assert!(
+        body.profiles.iter().any(|e| e.plan_end.is_some()),
+        "fixture never populates a plan end"
     );
     let value = serde_json::to_value(&body).unwrap();
     assert!(
@@ -3965,6 +3985,40 @@ fn build_status_stale_reads_the_third_party_streak_for_a_member_without_oauth() 
         stale_of("zai", &v),
         false,
         "a hybrid's OAuth Cached reading outranks its third-party stuck reading"
+    );
+
+    // A status line reading lands on the OAuth leg alone: its mark must not
+    // lift a provider member's stuck arm, whose 429 streak it says nothing of.
+    let tp_streaks = HashMap::from([("zai".to_string(), deep)]);
+    let oauth_usage = HashMap::from([(
+        "zai".to_string(),
+        crate::usage::UsageInfo {
+            tapped_in_streak: true,
+            ..Default::default()
+        },
+    )]);
+    let live = LiveSignals {
+        fetches_here: true,
+        status: &empty_status,
+        third_party_status: &tp_status,
+        third_party_streaks: &tp_streaks,
+        next_refresh: &next,
+        streaks: &empty_streaks,
+        pending_switch: None,
+        queue_anchor: None,
+        queue_blocked: &[],
+        usage: &oauth_usage,
+        last_error: None,
+        last_switch: None,
+        gateway: None,
+        proxies: None,
+        listen: None,
+    };
+    let v = status_value(&config, 300_000, Some(&live), false);
+    assert_eq!(
+        stale_of("zai", &v),
+        true,
+        "an OAuth body's status line mark must not lift a provider stuck arm"
     );
 }
 
@@ -4623,6 +4677,178 @@ fn build_status_ages_a_probed_account_at_its_probe_interval() {
     assert_eq!(entry(&v, "polled")["stale"], true);
 }
 
+/// Every published entry's `(name, plan_end)`, in body order.
+fn plan_ends_of(body: &serde_json::Value) -> Vec<(String, serde_json::Value)> {
+    body["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["name"].as_str().unwrap().to_string(),
+                p["plan_end"].clone(),
+            )
+        })
+        .collect()
+}
+
+fn plan_day(y: i32, m: u32, d: u32) -> Option<chrono::NaiveDate> {
+    chrono::NaiveDate::from_ymd_opt(y, m, d)
+}
+
+/// `profiles[].plan_end`: a coming `plan_ends` wins over `plan_renews`; a past
+/// one still publishes `ends` with its own date, unless a `plan_renews` later
+/// than it is set, which publishes that renewal; a billing day already past
+/// carries forward to its next monthly anniversary; neither date publishes
+/// `null`. Every date is hand-written, or for the carry hand-derived from the
+/// 1st of a month, which no month clamps.
+#[test]
+fn build_status_publishes_the_plan_end() {
+    use chrono::Datelike;
+
+    let _home = HomeSandbox::new();
+    let (body, next_first) = crate::testutil::on_one_local_day(|today| {
+        let mut marked = oauth_profile("marked");
+        marked.plan_ends = plan_day(2099, 11, 20);
+        marked.plan_renews = plan_day(2099, 4, 10);
+        let mut ended = oauth_profile("ended");
+        ended.plan_ends = plan_day(2020, 3, 2);
+        let mut lapsed = oauth_profile("lapsed");
+        lapsed.plan_ends = plan_day(2020, 3, 2);
+        lapsed.plan_renews = plan_day(2020, 1, 15);
+        let mut resubscribed = oauth_profile("resubscribed");
+        resubscribed.plan_ends = plan_day(2020, 3, 2);
+        resubscribed.plan_renews = plan_day(2099, 12, 15);
+        // The 1st of the month before last: its next anniversary on or after
+        // today is today itself on a 1st, else the 1st of next month.
+        let this_first = today.with_day(1).unwrap();
+        let mut renewing = oauth_profile("renewing");
+        renewing.plan_renews = Some(this_first - chrono::Months::new(2));
+        let next_first = if today.day() == 1 {
+            today
+        } else {
+            this_first + chrono::Months::new(1)
+        };
+        let names = [
+            "marked",
+            "ended",
+            "lapsed",
+            "resubscribed",
+            "renewing",
+            "bare",
+        ];
+        let config = AppConfig {
+            state: AppState::default(),
+            profiles: vec![
+                marked,
+                ended,
+                lapsed,
+                resubscribed,
+                renewing,
+                oauth_profile("bare"),
+            ],
+        };
+        crate::testutil::register_names(&names);
+        (status_value(&config, 60_000, None, false), next_first)
+    });
+    let entry = |name: &str, plan_end: serde_json::Value| (name.to_string(), plan_end);
+    assert_eq!(
+        plan_ends_of(&body),
+        vec![
+            entry(
+                "marked",
+                serde_json::json!({ "kind": "ends", "date": "2099-11-20" })
+            ),
+            entry(
+                "ended",
+                serde_json::json!({ "kind": "ends", "date": "2020-03-02" })
+            ),
+            entry(
+                "lapsed",
+                serde_json::json!({ "kind": "ends", "date": "2020-03-02" })
+            ),
+            entry(
+                "resubscribed",
+                serde_json::json!({ "kind": "renews", "date": "2099-12-15" })
+            ),
+            entry(
+                "renewing",
+                serde_json::json!({
+                    "kind": "renews",
+                    "date": format!("{}-{:02}-01", next_first.year(), next_first.month()),
+                })
+            ),
+            entry("bare", serde_json::Value::Null),
+        ]
+    );
+}
+
+/// A plan whose cached `/profile` reading says it cannot serve, canceled or
+/// refused by its organization, publishes no renewal: the billing day it
+/// would roll is a guess that reading overrules. A marked end still
+/// publishes, and an active reading keeps the renewal.
+#[test]
+fn build_status_publishes_no_renewal_for_a_plan_that_cannot_serve() {
+    let _home = HomeSandbox::new();
+    let reading = |status: &str| crate::usage::UsageInfo {
+        plan: Some(crate::usage::PlanInfo {
+            tier: crate::usage::PlanTier::Pro,
+            plan_display_name: None,
+            subscription_status: Some(status.to_string()),
+            codex_plan: None,
+            email: None,
+        }),
+        fetched_at: Some(crate::usage::now_ms()),
+        ..Default::default()
+    };
+    let renewing = |name: &str| {
+        let mut p = oauth_profile(name);
+        p.plan_renews = plan_day(2099, 12, 15);
+        p
+    };
+    let mut canceled_ending = renewing("canceled-ending");
+    canceled_ending.plan_ends = plan_day(2099, 11, 20);
+    let config = AppConfig {
+        state: AppState::default(),
+        profiles: vec![
+            renewing("canceled"),
+            renewing("refused"),
+            canceled_ending,
+            renewing("active"),
+        ],
+    };
+    crate::testutil::register_names(&["canceled", "refused", "canceled-ending", "active"]);
+    for (name, status) in [
+        ("canceled", "canceled"),
+        ("refused", crate::usage::ORG_REFUSED_STATUS),
+        ("canceled-ending", "canceled"),
+        ("active", "active"),
+    ] {
+        crate::profile_cache::write_profile_cache(
+            &crate::profile::ProfileName::from(name),
+            crate::profile_cache::USAGE_CACHE_FILE,
+            &reading(status),
+        );
+    }
+    let body = status_value(&config, 60_000, None, false);
+    let entry = |name: &str, plan_end: serde_json::Value| (name.to_string(), plan_end);
+    assert_eq!(
+        plan_ends_of(&body),
+        vec![
+            entry("canceled", serde_json::Value::Null),
+            entry("refused", serde_json::Value::Null),
+            entry(
+                "canceled-ending",
+                serde_json::json!({ "kind": "ends", "date": "2099-11-20" })
+            ),
+            entry(
+                "active",
+                serde_json::json!({ "kind": "renews", "date": "2099-12-15" })
+            ),
+        ]
+    );
+}
+
 /// A claude entry publishes the count its `limit_resets.json` holds: a reading
 /// of zero is `0`, and an account with no reading is `null`, never a zero
 /// clauth did not read.
@@ -5234,4 +5460,197 @@ fn build_status_nulls_next_refresh_for_a_stood_down_daemons_codex_stamp() {
         "a single-shot body keeps the codex entry's derived stamp, got {}",
         codex_entry(&single)
     );
+}
+
+// ── per-figure read times ──────────────────────────────────────────────────
+
+/// A claude account whose usage cache holds `body`, written as JSON so a
+/// fixture can carry the keys an older or a newer clauth writes.
+fn read_times_profile(name: &str, body: serde_json::Value) -> Profile {
+    crate::testutil::register_names(&[name]);
+    crate::profile_cache::write_profile_cache(
+        &crate::profile::ProfileName::from(name),
+        crate::profile_cache::USAGE_CACHE_FILE,
+        &serde_json::from_value::<crate::usage::UsageInfo>(body).unwrap(),
+    );
+    oauth_profile(name)
+}
+
+fn row(label: &str, pct: f64, read_at: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "label": label,
+        "utilization_pct": pct,
+        "resets_at": "2100-01-01T00:00:00+00:00",
+        "read_at": read_at,
+    })
+}
+
+/// A poll at 21:20 read the 5h, 7d, per-model and extra usage figures; a
+/// status line reading landing at 21:40 read the 5h and 7d again. The feed
+/// dates each row by its own read, the entry by its stalest figure, and an
+/// account whose only figures are status line readings by the older of them.
+#[test]
+fn each_published_window_carries_its_own_read_time() {
+    let _home = HomeSandbox::new();
+    let reset = "2100-01-01T00:00:00+00:00";
+    let polled = read_times_profile(
+        "polled",
+        serde_json::json!({
+            "five_hour": {"utilization": 20.0, "resets_at": reset},
+            "seven_day": {"utilization": 41.0, "resets_at": reset},
+            "weekly_scoped": [{"label": "7d Opus", "utilization": 12.0, "resets_at": reset}],
+            "extra_usage": {"is_enabled": true, "utilization": 6.0},
+            "fetched_at": 1_794_000_000_000u64,
+            "five_hour_read_at": 1_794_001_200_000u64,
+            "seven_day_read_at": 1_794_001_200_000u64,
+        }),
+    );
+    let tapped = |name: &str, five_read: u64, seven_read: u64| {
+        read_times_profile(
+            name,
+            serde_json::json!({
+                "five_hour": {"utilization": 20.0, "resets_at": reset},
+                "seven_day": {"utilization": 41.0, "resets_at": reset},
+                "five_hour_read_at": five_read,
+                "seven_day_read_at": seven_read,
+            }),
+        )
+    };
+    let seven_older = tapped("tapped", 1_794_001_260_000, 1_794_001_200_000);
+    let five_older = tapped("tapped5", 1_794_001_200_000, 1_794_001_260_000);
+    let config = AppConfig {
+        state: AppState {
+            profiles: vec!["polled".into(), "tapped".into(), "tapped5".into()],
+            ..AppState::default()
+        },
+        profiles: vec![polled, seven_older, five_older],
+    };
+
+    let v = status_value(&config, 300_000, None, false);
+    let polled = &v["profiles"][0];
+    assert_eq!(polled["fetched_at"], "2026-11-06T21:20:00+00:00");
+    assert_eq!(
+        polled["windows"],
+        serde_json::json!([
+            row("5h", 20.0, Some("2026-11-06T21:40:00+00:00")),
+            row("7d", 41.0, Some("2026-11-06T21:40:00+00:00")),
+            row("7d Opus", 12.0, Some("2026-11-06T21:20:00+00:00")),
+        ])
+    );
+    assert_eq!(
+        polled["extra_usage"],
+        serde_json::json!({"enabled": true, "percent": 6.0})
+    );
+    let tapped = &v["profiles"][1];
+    assert_eq!(tapped["fetched_at"], "2026-11-06T21:40:00+00:00");
+    assert_eq!(
+        tapped["windows"],
+        serde_json::json!([
+            row("5h", 20.0, Some("2026-11-06T21:41:00+00:00")),
+            row("7d", 41.0, Some("2026-11-06T21:40:00+00:00")),
+        ])
+    );
+    assert_eq!(v["profiles"][2]["fetched_at"], "2026-11-06T21:40:00+00:00");
+}
+
+/// A body an older clauth wrote carries no per-window read time: every row
+/// reads at the body's own stamp, and an undated body dates no row.
+#[test]
+fn a_body_without_read_times_dates_every_window_at_its_stamp() {
+    let _home = HomeSandbox::new();
+    let reset = "2100-01-01T00:00:00+00:00";
+    let older = |fetched_at: Option<u64>| {
+        let mut body = serde_json::json!({
+            "five_hour": {"utilization": 20.0, "resets_at": reset},
+            "seven_day": {"utilization": 41.0, "resets_at": reset},
+            "weekly_scoped": [{"label": "7d Opus", "utilization": 12.0, "resets_at": reset}],
+        });
+        if let Some(at) = fetched_at {
+            body["fetched_at"] = serde_json::json!(at);
+        }
+        body
+    };
+    let dated = read_times_profile("dated", older(Some(1_794_000_000_000)));
+    let undated = read_times_profile("undated", older(None));
+    let config = AppConfig {
+        state: AppState {
+            profiles: vec!["dated".into(), "undated".into()],
+            ..AppState::default()
+        },
+        profiles: vec![dated, undated],
+    };
+
+    let v = status_value(&config, 300_000, None, false);
+    let at = Some("2026-11-06T21:20:00+00:00");
+    assert_eq!(
+        v["profiles"][0]["windows"],
+        serde_json::json!([
+            row("5h", 20.0, at),
+            row("7d", 41.0, at),
+            row("7d Opus", 12.0, at)
+        ])
+    );
+    assert_eq!(
+        v["profiles"][1]["windows"],
+        serde_json::json!([
+            row("5h", 20.0, None),
+            row("7d", 41.0, None),
+            row("7d Opus", 12.0, None)
+        ])
+    );
+}
+
+/// The age arm of `stale` reads the 5h and 7d figures' read: status line
+/// readings landing inside the threshold keep an account current however old
+/// its last poll, and the arm still fires once neither read them inside it.
+#[test]
+fn status_line_readings_inside_the_threshold_keep_an_account_current() {
+    let _home = HomeSandbox::new();
+    let interval_ms = 300_000;
+    let threshold = crate::profile_json::stale_after_ms(interval_ms);
+    let now = crate::usage::now_ms();
+    let reset = "2100-01-01T00:00:00+00:00";
+    let body = |five_read: u64, seven_read: u64| {
+        serde_json::json!({
+            "five_hour": {"utilization": 20.0, "resets_at": reset},
+            "seven_day": {"utilization": 41.0, "resets_at": reset},
+            "weekly_scoped": [{"label": "7d Opus", "utilization": 12.0, "resets_at": reset}],
+            "fetched_at": now - threshold - 600_000,
+            "five_hour_read_at": five_read,
+            "seven_day_read_at": seven_read,
+        })
+    };
+    let cases = [
+        ("both read a minute ago", now - 60_000, now - 60_000, false),
+        (
+            "the 7d read past the threshold",
+            now - 60_000,
+            now - threshold - 60_000,
+            true,
+        ),
+        (
+            "the 5h read past the threshold",
+            now - threshold - 60_000,
+            now - 60_000,
+            true,
+        ),
+        (
+            "neither read inside it",
+            now - threshold - 60_000,
+            now - threshold - 60_000,
+            true,
+        ),
+    ];
+    for (case, five_read, seven_read, stale) in cases {
+        let profile = read_times_profile("tap", body(five_read, seven_read));
+        let config = AppConfig {
+            state: AppState {
+                profiles: vec!["tap".into()],
+                ..AppState::default()
+            },
+            profiles: vec![profile],
+        };
+        let v = status_value(&config, interval_ms, None, false);
+        assert_eq!(v["profiles"][0]["stale"], stale, "{case}");
+    }
 }

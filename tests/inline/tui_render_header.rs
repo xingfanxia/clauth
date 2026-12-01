@@ -21,6 +21,7 @@ fn logo_slot_cols() -> usize {
 fn oauth_profile(name: &str, five_hour_pct: f64) -> (Profile, Option<UsageInfo>) {
     (
         Profile {
+            model_picker: None,
             name: name.into(),
             base_url: None,
             api_key: None,
@@ -30,11 +31,14 @@ fn oauth_profile(name: &str, five_hour_pct: f64) -> (Profile, Option<UsageInfo>)
             env: BTreeMap::new(),
             models: Default::default(),
             effort: None,
+            model_effort: Default::default(),
             fallback_threshold: None,
             weekly_threshold: None,
             last_resort: false,
             preferred: false,
             preferred_days: Vec::new(),
+            plan_ends: None,
+            plan_renews: None,
             rolling_token: false,
             max_auto_spend: None,
             check_weekly: true,
@@ -65,6 +69,7 @@ fn oauth_profile(name: &str, five_hour_pct: f64) -> (Profile, Option<UsageInfo>)
 fn provider_profile(name: &str) -> (Profile, Option<UsageInfo>) {
     (
         Profile {
+            model_picker: None,
             name: name.into(),
             base_url: Some("https://api.example.com".to_string()),
             api_key: Some("key".to_string()),
@@ -74,11 +79,14 @@ fn provider_profile(name: &str) -> (Profile, Option<UsageInfo>) {
             env: BTreeMap::new(),
             models: Default::default(),
             effort: None,
+            model_effort: Default::default(),
             fallback_threshold: None,
             weekly_threshold: None,
             last_resort: false,
             preferred: false,
             preferred_days: Vec::new(),
+            plan_ends: None,
+            plan_renews: None,
             rolling_token: false,
             max_auto_spend: None,
             check_weekly: true,
@@ -459,6 +467,84 @@ fn row1_gauge_dates_a_late_workers_reading_with_no_deadline() {
     assert_eq!(
         left, "[ 0 live ]  [ — tok/s ] · uwuclxdy 42% · 6m ago [████░░░░░░]",
         "the reading dates itself: the 90 s interval plus the 270 s reading age"
+    );
+}
+
+/// The gauge shows the 5h figure, so a status line reading that read it an
+/// hour ago dates it, not the overdue poll two hours back that fetched the
+/// body before it. An hour, never a minute: the age buckets up to 2h, so only
+/// a stalled-for-an-hour test thread can flip the pin.
+#[test]
+fn row1_gauge_dates_the_5h_figure_by_its_own_read() {
+    let _home = crate::testutil::HomeSandbox::new();
+    let (profile, usage) = oauth_profile("uwuclxdy", 42.0);
+    let interval =
+        crate::usage::usage_interval_ms(&profile, AppState::default().refresh_interval_ms);
+    let now = crate::usage::now_ms();
+    let usage = usage.map(|u| UsageInfo {
+        fetched_at: Some(now - interval - 7_200_000),
+        five_hour_read_at: Some(now - 3_600_000),
+        ..u
+    });
+    let mut app = app_with(vec![(profile, usage)], Some("uwuclxdy"));
+    app.tab = Tab::Tokens;
+    let chars: Vec<char> = row_content(&app, 120, 1).chars().collect();
+    let left: String = chars[..60].iter().collect();
+    assert_eq!(
+        left,
+        "[ 0 live ]  [ — tok/s ] · uwuclxdy 42% · 1h ago [████░░░░░░]"
+    );
+}
+
+/// A 5h read stamp the body's fetch superseded dates nothing: a poll reads
+/// every window, so the gauge dates the figure by the poll, never by the
+/// stamp it replaced. An hour bucket on both sides, so only a stalled-for-an-
+/// hour test thread can flip the pin.
+#[test]
+fn row1_gauge_dates_a_superseded_read_by_the_poll() {
+    let _home = crate::testutil::HomeSandbox::new();
+    let (profile, usage) = oauth_profile("uwuclxdy", 42.0);
+    let interval =
+        crate::usage::usage_interval_ms(&profile, AppState::default().refresh_interval_ms);
+    let now = crate::usage::now_ms();
+    let usage = usage.map(|u| UsageInfo {
+        fetched_at: Some(now - interval - 3_570_000),
+        five_hour_read_at: Some(now - 7_260_000),
+        ..u
+    });
+    let mut app = app_with(vec![(profile, usage)], Some("uwuclxdy"));
+    app.tab = Tab::Tokens;
+    let chars: Vec<char> = row_content(&app, 120, 1).chars().collect();
+    let left: String = chars[..60].iter().collect();
+    assert_eq!(
+        left, "[ 0 live ]  [ — tok/s ] · uwuclxdy 42% · 1h ago [████░░░░░░]",
+        "the superseded stamp dates nothing; the poll's own age draws"
+    );
+}
+
+/// A 5h read stamp ahead of the clock dates nothing: the gauge falls back to
+/// the reading's poll clock instead of rendering the future stamp as `now`.
+/// An hour, never a minute: the age buckets up to 2h, so only a stalled-for-
+/// an-hour test thread can flip the pin.
+#[test]
+fn row1_gauge_falls_back_to_the_poll_clock_on_a_future_5h_read() {
+    let _home = crate::testutil::HomeSandbox::new();
+    let (profile, usage) = oauth_profile("uwuclxdy", 42.0);
+    let interval =
+        crate::usage::usage_interval_ms(&profile, AppState::default().refresh_interval_ms);
+    let now = crate::usage::now_ms();
+    let usage = usage.map(|u| UsageInfo {
+        fetched_at: Some(now - interval - 3_570_000),
+        five_hour_read_at: Some(now + 3_600_000),
+        ..u
+    });
+    let mut app = app_with(vec![(profile, usage)], Some("uwuclxdy"));
+    app.tab = Tab::Tokens;
+    let chars: Vec<char> = row_content(&app, 120, 1).chars().collect();
+    let left: String = chars[..60].iter().collect();
+    assert_eq!(
+        left, "[ 0 live ]  [ — tok/s ] · uwuclxdy 42% · 1h ago [████░░░░░░]",
+        "the future stamp dates nothing; the poll's own age draws"
     );
 }
 

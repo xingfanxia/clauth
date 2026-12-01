@@ -1454,6 +1454,200 @@ fn the_runway_reaches_the_delegate_receipt_through_live_usage_json() {
     );
 }
 
+/// The live-usage clause shows the 5h and 7d figures alone, so it dates them
+/// by their own read: a status line reading 10 minutes ago, not the poll 40
+/// minutes ago that last read the per-model cap and extra usage, which the
+/// full headroom payload still dates. The payload and the prose take one
+/// spelled instant, so neither age moves with the wall clock.
+#[test]
+fn the_live_usage_clause_dates_its_5h_and_7d_by_their_own_read() {
+    let _home = HomeSandbox::new();
+    crate::testutil::register_names(&["tap"]);
+    let now = crate::usage::now_ms();
+    let reset = "2100-01-01T00:00:00+00:00";
+    let usage: UsageInfo = serde_json::from_value(serde_json::json!({
+        "five_hour": {"utilization": 20.0, "resets_at": reset},
+        "seven_day": {"utilization": 41.0, "resets_at": reset},
+        "weekly_scoped": [{"label": "7d Opus", "utilization": 12.0, "resets_at": reset}],
+        "extra_usage": {"is_enabled": true, "utilization": 6.0},
+        "fetched_at": now - 40 * 60_000,
+        "five_hour_read_at": now - 10 * 60_000,
+        "seven_day_read_at": now - 10 * 60_000,
+    }))
+    .unwrap();
+    let name = ProfileName::from("tap");
+    write_profile_cache(&name, USAGE_CACHE_FILE, &usage);
+    let windows = crate::profile_json::profile_windows_for_at(&name, now);
+
+    let lu = live_usage_json(Some("tap"), Some(&windows));
+    assert_eq!(lu["fetched_secs_ago"].as_u64(), Some(600));
+    assert_eq!(
+        render::live_usage_prose(&lu, "target"),
+        "target `tap`: 5h 20% used, 7d 41% used (cached 10m ago)"
+    );
+    let poll = quota_payload_at(&name, now);
+    assert_eq!(poll["fetched_secs_ago"].as_u64(), Some(2400));
+}
+
+/// A polled body whose 5h and 7d a status line reading dated after the poll
+/// publishes per-row `read_at`, and the quota prose groups the figures by each
+/// window's own read. The payload and the prose take one spelled instant, so
+/// no age either asserts moves with the wall clock.
+#[test]
+fn the_quota_prose_groups_a_mixed_age_body_by_each_figures_own_read() {
+    let _home = HomeSandbox::new();
+    crate::testutil::register_names(&["mix"]);
+    let now = crate::usage::now_ms();
+    let now_secs = i64::try_from(now / 1000).unwrap();
+    let usage: UsageInfo = serde_json::from_value(serde_json::json!({
+        "five_hour": {"utilization": 20.0, "resets_at": null},
+        "seven_day": {"utilization": 41.0, "resets_at": null},
+        "weekly_scoped": [{"label": "7d Opus", "utilization": 12.0, "resets_at": null}],
+        "fetched_at": now - 40 * 60_000,
+        "five_hour_read_at": now - 10 * 60_000,
+        "seven_day_read_at": now - 10 * 60_000,
+    }))
+    .unwrap();
+    write_profile_cache(&ProfileName::from("mix"), USAGE_CACHE_FILE, &usage);
+    let quota = quota_payload_at(&ProfileName::from("mix"), now);
+    assert!(
+        quota["windows"][0]["read_at"].as_str().is_some(),
+        "fixture control: the published row carries its read: {quota}"
+    );
+    let prose = render::running_status_prose_at(
+        &serde_json::json!({
+            "job_id": "d-1",
+            "status": "running",
+            "quota": quota,
+        }),
+        now_secs,
+    );
+    assert!(
+        prose.ends_with(
+            "; quota: 5h 20% used, 7d 41% used (cached 10m ago); \
+             7d Opus 12% used (cached 40m ago)"
+        ),
+        "{prose}"
+    );
+
+    // A pair read 10m ago with a fetch-only figure at the 40m poll is ONE row
+    // group; the group's own read dates it, never the body's stalest figure.
+    let one: UsageInfo = serde_json::from_value(serde_json::json!({
+        "five_hour": {"utilization": 20.0, "resets_at": null},
+        "seven_day": {"utilization": 41.0, "resets_at": null},
+        "extra_usage": {"is_enabled": true, "monthly_limit": 50.0, "used_credits": 3.0},
+        "fetched_at": now - 40 * 60_000,
+        "five_hour_read_at": now - 10 * 60_000,
+        "seven_day_read_at": now - 10 * 60_000,
+    }))
+    .unwrap();
+    crate::testutil::register_names(&["mixone"]);
+    write_profile_cache(&ProfileName::from("mixone"), USAGE_CACHE_FILE, &one);
+    let quota = quota_payload_at(&ProfileName::from("mixone"), now);
+    let prose = render::running_status_prose_at(
+        &serde_json::json!({
+            "job_id": "d-2",
+            "status": "running",
+            "quota": quota,
+        }),
+        now_secs,
+    );
+    assert!(
+        prose.ends_with("; quota: 5h 20% used, 7d 41% used (cached 10m ago)"),
+        "{prose}"
+    );
+}
+
+/// The quota prose groups by each published row's own read even when the
+/// payload carries no whole-body age — an older clauth's cache body (no
+/// `fetched_at`) that a status line reading dated afterwards. The payload and
+/// the prose take one spelled instant, so no age either asserts moves with the
+/// wall clock. The roster's row prints no age, so it stays the bare line byte
+/// for byte: the CALLER, never the payload, decides whether figures are dated.
+#[test]
+fn the_quota_prose_dates_an_older_bodys_rows_by_their_own_read() {
+    let _home = HomeSandbox::new();
+    save_profile(&Profile::new("old".to_string(), None, None)).expect("save old");
+    save_app_state(&AppState {
+        active_profile: Some("old".into()),
+        profiles: vec!["old".into()],
+        ..Default::default()
+    })
+    .expect("save state");
+    let now = crate::usage::now_ms();
+    let now_secs = i64::try_from(now / 1000).unwrap();
+    let read = now - 10 * 60_000;
+    let older = |five: Option<u64>, seven: Option<u64>| -> UsageInfo {
+        serde_json::from_value(serde_json::json!({
+            "five_hour": {"utilization": 20.0, "resets_at": null},
+            "seven_day": {"utilization": 41.0, "resets_at": null},
+            "weekly_scoped": [{"label": "7d Opus", "utilization": 12.0, "resets_at": null}],
+            "five_hour_read_at": five,
+            "seven_day_read_at": seven,
+        }))
+        .expect("an older cache body parses")
+    };
+    let prose = |quota: serde_json::Value| {
+        render::running_status_prose_at(
+            &serde_json::json!({
+                "job_id": "d-old",
+                "status": "running",
+                "quota": quota,
+            }),
+            now_secs,
+        )
+    };
+
+    // Only the 5h figure was dated: it carries its own read, the rows nothing
+    // dates print bare, and the verdict rides the pair read the account is
+    // judged by.
+    write_profile_cache(
+        &ProfileName::from("old"),
+        USAGE_CACHE_FILE,
+        &older(Some(read), None),
+    );
+    let quota = quota_payload_at(&ProfileName::from("old"), now);
+    assert!(
+        quota["fetched_secs_ago"].is_null(),
+        "fixture: an older body dates no whole-body age: {quota}"
+    );
+    let text = prose(quota);
+    assert!(
+        text.ends_with(
+            "; quota: 5h 20% used (cached 10m ago, stale); 7d 41% used, \
+             7d Opus 12% used"
+        ),
+        "the 5h row keeps the age its status line reading gave it: {text}",
+    );
+
+    // A reading that dated both windows groups them under one clause.
+    write_profile_cache(
+        &ProfileName::from("old"),
+        USAGE_CACHE_FILE,
+        &older(Some(read), Some(read)),
+    );
+    let quota = quota_payload_at(&ProfileName::from("old"), now);
+    assert!(
+        quota["fetched_secs_ago"].is_null(),
+        "fixture: an older body dates no whole-body age: {quota}"
+    );
+    let text = prose(quota);
+    assert!(
+        text.ends_with("; quota: 5h 20% used, 7d 41% used (cached 10m ago); 7d Opus 12% used"),
+        "the pair the reading dated groups together: {text}",
+    );
+
+    // The roster's row prints no age today, so it keeps the bare line.
+    assert_eq!(
+        lines(&call_profiles(Some(vec!["old"]), None)),
+        vec![
+            "- old (global active) [anthropic]: 5h 20% used, 7d 41% used, \
+             7d Opus 12% used; tier unknown"
+        ],
+        "the roster's bare line stays byte for byte",
+    );
+}
+
 /// One-wallet control for the ruling: a profile whose cache carries a single
 /// funded wallet renders exactly as it did before the rule — same figure,
 /// same row shape.
@@ -2020,6 +2214,106 @@ fn a_named_accounts_advisor_row_prints_among_its_binds() {
             "- vendor [DeepSeek, api.deepseek.com]: usage unknown; models: opus -> \
              deepseek-v4-pro, advisor -> opus; no api key"
         ],
+    );
+}
+
+/// A row names when its plan ends or renews, and only when the user gave
+/// a date: the marked `plan_ends` day (still `ends` once past), a
+/// `plan_renews` later than a past end, else the next `plan_renews` day. A
+/// plan whose cached reading says canceled or refused names no renewal. The
+/// JSON row carries the same `plan_end` object `status.json` publishes.
+#[test]
+fn the_roster_names_when_a_plan_ends_or_renews() {
+    let _home = HomeSandbox::new();
+    let day = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d);
+    let dated = |name: &str, ends, renews| {
+        let mut p = Profile::new(name.to_string(), None, None);
+        p.plan_ends = ends;
+        p.plan_renews = renews;
+        save_profile(&p).expect("save a dated profile");
+    };
+    dated("ending", day(2099, 11, 20), day(2099, 4, 10));
+    dated("ended", day(2020, 3, 2), None);
+    dated("resubscribed", day(2020, 3, 2), day(2099, 12, 15));
+    dated("renewing", None, day(2099, 12, 15));
+    dated("gone", None, day(2099, 12, 15));
+    dated("held", None, day(2099, 12, 15));
+    save_profile(&Profile::new("plain".to_string(), None, None)).expect("save plain");
+    let names = [
+        "ending",
+        "ended",
+        "resubscribed",
+        "renewing",
+        "gone",
+        "held",
+        "plain",
+    ];
+    save_app_state(&AppState {
+        active_profile: Some("plain".into()),
+        profiles: names.iter().map(|n| (*n).into()).collect(),
+        ..Default::default()
+    })
+    .expect("save state");
+    for (name, status) in [
+        ("gone", "canceled"),
+        ("held", crate::usage::ORG_REFUSED_STATUS),
+    ] {
+        write_profile_cache(
+            &crate::profile::ProfileName::from(name),
+            USAGE_CACHE_FILE,
+            &UsageInfo {
+                plan: Some(PlanInfo {
+                    tier: PlanTier::Free,
+                    plan_display_name: None,
+                    subscription_status: Some(status.to_string()),
+                    codex_plan: None,
+                    email: None,
+                }),
+                ..Default::default()
+            },
+        );
+    }
+
+    let config = crate::profile::load_config().expect("config");
+    let live = crate::live_sessions::LiveTally::collect(&config);
+    let plan_end = |name: &str| {
+        let p = config
+            .find(&crate::profile::ProfileName::from(name))
+            .expect("seeded");
+        profile_row(p, &config, crate::usage::now_epoch_secs(), &live)
+            .get("plan_end")
+            .cloned()
+    };
+    assert_eq!(
+        (
+            lines(&call_profiles(None, None)),
+            names.map(plan_end).to_vec(),
+        ),
+        (
+            vec![
+                "- ending [anthropic]: usage unknown; tier unknown; plan ends 2099-11-20"
+                    .to_string(),
+                "- ended [anthropic]: usage unknown; tier unknown; plan ends 2020-03-02"
+                    .to_string(),
+                "- resubscribed [anthropic]: usage unknown; tier unknown; plan renews 2099-12-15"
+                    .to_string(),
+                "- renewing [anthropic]: usage unknown; tier unknown; plan renews 2099-12-15"
+                    .to_string(),
+                "- gone [anthropic, Free]: usage unknown; subscription canceled".to_string(),
+                "- held [anthropic, Free]: usage unknown; org refused".to_string(),
+                "- plain (global active) [anthropic]: usage unknown; tier unknown".to_string(),
+            ],
+            vec![
+                Some(serde_json::json!({ "kind": "ends", "date": "2099-11-20" })),
+                Some(serde_json::json!({ "kind": "ends", "date": "2020-03-02" })),
+                Some(serde_json::json!({ "kind": "renews", "date": "2099-12-15" })),
+                Some(serde_json::json!({ "kind": "renews", "date": "2099-12-15" })),
+                None,
+                None,
+                None,
+            ],
+        ),
+        "(the reply's rows, each row's JSON `plan_end`)"
     );
 }
 

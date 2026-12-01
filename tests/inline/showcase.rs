@@ -303,10 +303,14 @@ fn oauth_profile(
         limit_resets: None,
         open_at: None,
         fetched_at: None,
+        five_hour_read_at: None,
+        seven_day_read_at: None,
         no_five_hour_limit: false,
+        tapped_in_streak: false,
     };
     (
         Profile {
+            model_picker: None,
             name: name.into(),
             base_url: None,
             api_key: None,
@@ -316,11 +320,14 @@ fn oauth_profile(
             env: BTreeMap::new(),
             models: Default::default(),
             effort: None,
+            model_effort: Default::default(),
             fallback_threshold,
             weekly_threshold: None,
             last_resort: false,
             preferred: false,
             preferred_days: Vec::new(),
+            plan_ends: None,
+            plan_renews: None,
             rolling_token: false,
             max_auto_spend: None,
             check_weekly: true,
@@ -357,6 +364,7 @@ fn oauth_profile(
 
 fn api_profile(name: &str) -> (Profile, Option<UsageInfo>, Option<FetchStatus>) {
     let profile = Profile {
+        model_picker: None,
         name: name.into(),
         base_url: Some("https://api.example.com".to_string()),
         api_key: Some(
@@ -368,11 +376,14 @@ fn api_profile(name: &str) -> (Profile, Option<UsageInfo>, Option<FetchStatus>) 
         env: BTreeMap::new(),
         models: Default::default(),
         effort: None,
+        model_effort: Default::default(),
         fallback_threshold: None,
         weekly_threshold: None,
         last_resort: false,
         preferred: false,
         preferred_days: Vec::new(),
+        plan_ends: None,
+        plan_renews: None,
         rolling_token: false,
         max_auto_spend: None,
         check_weekly: true,
@@ -396,6 +407,7 @@ fn api_profile(name: &str) -> (Profile, Option<UsageInfo>, Option<FetchStatus>) 
 fn failed_profile(name: &str) -> (Profile, Option<UsageInfo>, Option<FetchStatus>) {
     (
         Profile {
+            model_picker: None,
             name: name.into(),
             base_url: None,
             api_key: None,
@@ -405,11 +417,14 @@ fn failed_profile(name: &str) -> (Profile, Option<UsageInfo>, Option<FetchStatus
             env: BTreeMap::new(),
             models: Default::default(),
             effort: None,
+            model_effort: Default::default(),
             fallback_threshold: Some(90.0),
             weekly_threshold: None,
             last_resort: false,
             preferred: false,
             preferred_days: Vec::new(),
+            plan_ends: None,
+            plan_renews: None,
             rolling_token: false,
             max_auto_spend: None,
             check_weekly: true,

@@ -22,12 +22,13 @@ use super::proxies::ProxySlot;
 use crate::profile::{AppConfig, Profile, ProfileName};
 use crate::profile_cache::{USAGE_CACHE_FILE, load_profile_cache, profile_cache_mtime_ms};
 use crate::profile_json::{
-    OauthAge, Window, oauth_age, provider_label, published_profile_windows_with_label,
-    publishes_a_live_window, stale_after_ms, tier_label, usage_cache_file, usage_windows,
+    OauthAge, Window, oauth_age, oauth_chain_age, provider_label,
+    published_profile_windows_with_label, publishes_a_live_window, stale_after_ms, tier_label,
+    usage_cache_file, usage_windows,
 };
 use crate::usage::{
-    FetchStatus, LegKey, UsageInfo, is_stuck_rate_limited, ms_to_iso, now_ms,
-    selected_next_refresh, windows_maxed,
+    FetchStatus, LegKey, PlanEnd, UsageInfo, is_stuck_rate_limited, ms_to_iso, now_ms,
+    parse_plan_date, render_plan_date, selected_next_refresh, windows_maxed,
 };
 
 /// Bump when the JSON shape changes in a way readers must branch on. 2: the
@@ -63,11 +64,13 @@ pub(crate) struct LiveSignals<'a> {
     pub(crate) third_party_streaks: &'a HashMap<String, u32>,
     pub(crate) next_refresh: &'a HashMap<LegKey, u64>,
     /// Consecutive-429 streaks, so a profile whose live `status` is `RateLimited`
-    /// AND whose streak has passed the active cap can be published as `stale` (a
-    /// deep-slot stuck read the daemon distrusts — the same judgment
-    /// `scan_auto_switch` acts on). Empty for the single-shot `status --json` (no
-    /// daemon), so the STUCK arm is always `false` there; the age arm needs no
-    /// store and fires on both paths.
+    /// AND whose streak has passed the active cap, with no status line reading
+    /// landed since that streak began (`usage` below says), can be published as
+    /// `stale` (a deep-slot stuck read the daemon distrusts; the switch scans
+    /// read the same boundary without the landing mark, so they still judge a
+    /// member whose reading landed). Empty for the single-shot `status --json`
+    /// (no daemon), so the STUCK arm is always `false` there; the age arm needs
+    /// no store and fires on both paths.
     pub(crate) streaks: &'a HashMap<String, u32>,
     /// The switch target the daemon has accepted but not yet applied (from
     /// `pending_switch`), so a reader can show in-flight truth instead of a
@@ -105,7 +108,9 @@ pub(crate) struct LiveSignals<'a> {
     /// The scheduler's OAuth usage store snapshot, for the two exclusions the
     /// queue membership rule reads off it (the daemon's own context): a
     /// canceled plan, and one whose stored verdict says its plan has no 5h
-    /// limit.
+    /// limit; and for whether a status line reading has landed since a
+    /// profile's 429 streak began ([`UsageInfo::tapped_in_streak`]), which the
+    /// stuck arm reads.
     pub(crate) usage: &'a HashMap<String, UsageInfo>,
     /// The gateway slot the daemon's supervisor last published. `None`
     /// single-shot or before the supervisor's first publish, where the slot
@@ -290,11 +295,53 @@ pub(crate) struct CapBlock {
     pub(crate) percent: Option<f64>,
 }
 
+/// When a profile's plan ends or renews ([`crate::usage::PlanEnd`]), as
+/// published per profile. The whole object is `null` when no date applies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub(crate) struct PlanEndEntry {
+    /// `ends`: the profile's `plan_ends`, published as it is after the day
+    /// passes, so a reader compares it to its own today; `renews`: the next
+    /// billing day off `plan_renews`, carried forward a month at a time once
+    /// it passes.
+    pub(crate) kind: String,
+    /// `YYYY-MM-DD`, a local calendar day.
+    pub(crate) date: String,
+}
+
+impl PlanEndEntry {
+    /// The published form of `end`.
+    pub(crate) fn of(end: PlanEnd) -> Self {
+        let kind = match end {
+            PlanEnd::Ends(_) => "ends",
+            PlanEnd::Renews(_) => "renews",
+        };
+        Self {
+            kind: kind.to_string(),
+            date: render_plan_date(end.day()),
+        }
+    }
+
+    /// The end this entry publishes, read back; `None` for a kind or date
+    /// this build does not know.
+    pub(crate) fn read(&self) -> Option<PlanEnd> {
+        let day = parse_plan_date(&self.date)?;
+        match self.kind.as_str() {
+            "ends" => Some(PlanEnd::Ends(day)),
+            "renews" => Some(PlanEnd::Renews(day)),
+            _ => None,
+        }
+    }
+}
+
 /// One `profiles[]` entry of the published `status.json` body — the shape both
 /// the writer ([`build_profile_entries`], serialized by [`build_status`]) and
 /// the reader (`clauth list`'s table rows) derive from, so a reader's field
 /// access cannot drift from what the writer emits. Contract: wiki/Daemon.md.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the status feed's wire shape: each bool is a published field whose serde key keeps its name"
+)]
 pub(crate) struct ProfileEntry {
     #[schema(value_type = String)]
     pub(crate) name: ProfileName,
@@ -338,7 +385,8 @@ pub(crate) struct ProfileEntry {
     #[schema(required = true)]
     pub(crate) fetch_status: Option<String>,
     /// Additive: true when this reading is distrusted, by
-    /// either arm — a deep-slot stuck RateLimited, or reading age past
+    /// either arm — a deep-slot stuck RateLimited that no status line reading
+    /// has landed on since its streak began, or reading age past
     /// `stale_after_ms(interval)` (the stuck arm needs the live stores and is
     /// `false` single-shot). Readers dim it / show a "stuck" cue instead of
     /// treating it as current truth.
@@ -348,11 +396,15 @@ pub(crate) struct ProfileEntry {
     /// chain windows were read
     /// ([`crate::profile_cache::ThirdPartyCopy::chain_read_at`]), so a stale
     /// display figure beside a fresh chain window silences neither alert.
-    /// Never published: `stale` keeps meaning the stalest figure's age.
+    /// Never published: the published `stale` judges an OAuth reading by its 5h
+    /// and 7d figures' read ([`crate::profile_json::oauth_chain_age`]), while
+    /// the `fetched_at` beside it stamps the stalest figure
+    /// ([`UsageInfo::oldest_read_at`]).
     #[serde(skip)]
     pub(crate) alert_stale: bool,
-    /// ISO-8601 UTC stamp of when the published figures were last fetched
-    /// (OAuth: the body's `fetched_at`; third-party: the cache write; codex:
+    /// ISO-8601 UTC stamp of when the published figures were last read, never
+    /// younger than the stalest of them (OAuth: the body's stalest figure,
+    /// [`UsageInfo::oldest_read_at`]; third-party: the cache write; codex:
     /// the body's `fetched_at`, or the cache write where that stamp is missing
     /// or in the future); `None` when there is no cache, a codex cache that
     /// does not parse, or an undated OAuth body.
@@ -469,6 +521,10 @@ pub(crate) struct ProfileEntry {
     /// it to `false`.
     #[serde(default)]
     pub(crate) disabled: bool,
+    /// Additive (schema stays 2): when the plan ends or renews, `null` when
+    /// neither is known. Never required: an older daemon's body lacks it.
+    #[serde(default)]
+    pub(crate) plan_end: Option<PlanEndEntry>,
 }
 
 /// The per-profile entries [`build_status`] publishes — typed, so a reader
@@ -583,7 +639,7 @@ pub(crate) fn build_profile_entries(
             };
 
             // The clocks the two derivations below read. A DATED OAuth body
-            // dates off its own `fetched_at` stamp — the same age contract
+            // dates off its own stamps (its stalest figure's read) — the same age contract
             // (`oauth_age`) every other surface reads — because a plan-only
             // cache rewrite (`apply_outcome`'s `plan_refresh` write, the
             // hourly `/profile` ride on a 429'd `/usage`) moves the mtime
@@ -614,7 +670,7 @@ pub(crate) fn build_profile_entries(
                 }
             } else {
                 let clock = match oauth_age(oauth_usage.as_ref(), now) {
-                    OauthAge::Dated(_) => oauth_usage.as_ref().and_then(|u| u.fetched_at),
+                    OauthAge::Dated(_) => oauth_usage.as_ref().and_then(UsageInfo::oldest_read_at),
                     OauthAge::Absent | OauthAge::Undated => mtime_ms,
                 };
                 (clock.map(|at| Some(now.saturating_sub(at))), clock)
@@ -729,11 +785,14 @@ pub(crate) fn build_profile_entries(
             // `stale` = the daemon distrusts this reading, by either arm:
             //
             // * a deep-slot stuck RateLimited (live status RateLimited AND the
-            //   429 streak past the active cap). OAuth-first with a third-party
-            //   fallback: a member with no OAuth status entry is judged off its
-            //   third-party status + streak — the same predicate
-            //   `scan_auto_switch` distrusts — so the published flag and the
-            //   switch decision cannot drift for a third-party member either.
+            //   429 streak past the active cap) that no status line reading has
+            //   landed on since its streak began: the daemon's own store says
+            //   whether one has. OAuth-first with a third-party fallback: a
+            //   member with no OAuth status entry is judged off its third-party
+            //   status + streak — the same deep boundary the switch scans read,
+            //   and no status line reading lands on that leg — so the published
+            //   flag and the switch decision cannot drift for a third-party
+            //   member either.
             // * cache AGE past `2 × max(interval, 5min) + interval` (#74): a
             //   figure that old is one nothing is maintaining, live scheduler
             //   or none. Keyed to the LIVE interval (a long interval is an
@@ -743,32 +802,35 @@ pub(crate) fn build_profile_entries(
             //   live-maxed exemption below is inherited via `spent_skipped`:
             //   a window pinned at the API's 100% cap cannot change by
             //   polling, so age distrusts nothing about it.
-            // OAuth AGE goes through the one contract (`oauth_age`), so this
-            // feed's `stale`, the TUI cue and the MCP payloads cannot answer
-            // differently about the same file. `fetch_status` and
+            // OAuth AGE goes through the one contract (`oauth_age` and
+            // `oauth_chain_age`), so this feed's `stale`, the TUI cue and the
+            // MCP payloads cannot answer differently about the same file. `fetch_status` and
             // `next_refresh_at` above are a separate question (the last fetch
             // OUTCOME, not the reading's age) and read the two clocks above.
             // A third-party age is its cache's mtime, which a proxy copy dates
             // to its stalest figure, so a shown age is never younger than that
-            // figure. An OAuth body with no stamp or a future one is
-            // stale with no age published: its figures stay visible, and
-            // nothing claims to date them.
+            // figure; an OAuth one is its stalest figure's read too. The OAuth
+            // age arm judges the 5h and 7d figures' read
+            // (`oauth_chain_age`), so status line readings landing inside the
+            // threshold keep the account current past its last fetch's age.
+            // An OAuth body with no stamp or a future one is stale with no age
+            // published: its figures stay visible, and nothing claims to date
+            // them.
             let (age_source_ms, past_threshold) = if p.usage_cache_is_third_party() {
                 (
                     mtime_ms,
                     mtime_ms.is_some_and(|at| now.saturating_sub(at) > stale_after_ms(interval_ms)),
                 )
             } else {
-                let age = oauth_age(oauth_usage.as_ref(), now);
                 // The stamp publishes only when this feed trusts it: an undated
-                // or future-stamped body carries `stale` with no `fetched_at`.
-                let at = match age {
-                    OauthAge::Dated(_) => oauth_usage.as_ref().and_then(|u| u.fetched_at),
+                // or future-stamped body carries no `fetched_at`.
+                let at = match oauth_age(oauth_usage.as_ref(), now) {
+                    OauthAge::Dated(_) => oauth_usage.as_ref().and_then(UsageInfo::oldest_read_at),
                     OauthAge::Absent | OauthAge::Undated => None,
                 };
                 (
                     at,
-                    age.is_stale(
+                    oauth_chain_age(oauth_usage.as_ref(), now).is_stale(
                         stale_after_ms(interval_ms),
                         oauth_usage.as_ref().is_some_and(publishes_a_live_window),
                     ),
@@ -793,6 +855,9 @@ pub(crate) fn build_profile_entries(
                     Some(s) => is_stuck_rate_limited(
                         s,
                         sig.streaks.get(name.as_str()).copied().unwrap_or(0),
+                        sig.usage
+                            .get(name.as_str())
+                            .is_some_and(|u| u.tapped_in_streak),
                     ),
                     None => sig
                         .third_party_status
@@ -805,6 +870,7 @@ pub(crate) fn build_profile_entries(
                                     .get(name.as_str())
                                     .copied()
                                     .unwrap_or(0),
+                                false,
                             )
                         }),
                 },
@@ -861,6 +927,18 @@ pub(crate) fn build_profile_entries(
             // One load for the count and its stamp: a second read could pair a
             // new count with an old date.
             let banked_resets = crate::profile_cache::claude_limit_resets_reading(name);
+            // A plan the entry's own disk body reads as canceled or refused
+            // publishes no renewal.
+            let plan_end = i64::try_from(now / 1000)
+                .ok()
+                .and_then(crate::format::local_day)
+                .and_then(|today| {
+                    p.plan_dates().end(
+                        today,
+                        crate::fallback::refuses_service_from_info(oauth_usage.as_ref()),
+                    )
+                })
+                .map(PlanEndEntry::of);
 
             ProfileEntry {
                 name: name.clone(),
@@ -924,6 +1002,7 @@ pub(crate) fn build_profile_entries(
                     .filter(|at| *at <= now_ms())
                     .map(ms_to_iso),
                 disabled: p.is_disabled(),
+                plan_end,
             }
         })
         .collect()
@@ -1097,6 +1176,8 @@ pub(crate) fn build_codex_entries(
                 limit_resets_read_at: banked_resets.and(clock_ms).map(ms_to_iso),
                 // The codex roster has no disabled state.
                 disabled: false,
+                // A ChatGPT plan's end is not read.
+                plan_end: None,
             }
         })
         .collect()

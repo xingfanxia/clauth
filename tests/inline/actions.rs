@@ -1131,6 +1131,7 @@ impl OneShotStores {
             &self.third_party_streaks,
             &self.kick_blocks,
         )
+        .map(|taken| taken.map(|taken| taken.action))
     }
 }
 
@@ -2616,7 +2617,7 @@ fn a_switch_after_a_switch_off_does_not_inherit_the_departed_accounts_env() {
     crate::claude::apply_profile_to_claude_settings(departing_ref, &[])
         .expect("seed the departing account's env into the live settings");
 
-    let (config, ()) = through_handle(config, |h| switch_off(h).expect("switch off"));
+    let (config, _departed) = through_handle(config, |h| switch_off(h).expect("switch off"));
     assert_eq!(
         config.state.active_profile, None,
         "fixture: the marker must be cleared, which is what the switch then reads"
@@ -2983,7 +2984,7 @@ fn a_fresh_capture_after_a_switch_off_strips_the_departed_accounts_env() {
     crate::claude::apply_profile_to_claude_settings(departing_ref, &[])
         .expect("seed the departing account's env into the live settings");
 
-    let (mut config, ()) = through_handle(config, |h| switch_off(h).expect("switch off"));
+    let (mut config, _departed) = through_handle(config, |h| switch_off(h).expect("switch off"));
     assert_eq!(
         config.state.active_profile, None,
         "fixture: the marker must be cleared, which is what the capture then reads"
@@ -3053,7 +3054,7 @@ fn a_tui_create_account_after_a_switch_off_strips_the_departed_accounts_env() {
     crate::claude::apply_profile_to_claude_settings(departing_ref, &[])
         .expect("seed the departing account's env into the live settings");
 
-    let (mut config, ()) = through_handle(config, |h| switch_off(h).expect("switch off"));
+    let (mut config, _departed) = through_handle(config, |h| switch_off(h).expect("switch off"));
     assert_eq!(
         config.state.active_profile, None,
         "fixture: the marker must be cleared, which is what the commit then reads"
@@ -7162,9 +7163,10 @@ fn delete_active_unwire_failure_keeps_profile_retryable() {
     crate::profile::save_app_state(&config.state).expect("persist state");
 
     // Force the settings unwire to fail: make ~/.claude/settings.json a directory
-    // so the merge-read inside `apply_profile_to_claude_settings` errors before
-    // any write. Deterministic and root-safe (a read-only chmod would be bypassed
-    // when the suite runs as root).
+    // so the delete's pre-check build (`refuse_live_apply_build`, before
+    // `clear_claude_credentials`) errors on its merge-read before any write.
+    // Deterministic and root-safe (a read-only chmod would be bypassed when the
+    // suite runs as root).
     let settings = home.home().join(".claude").join("settings.json");
     std::fs::create_dir_all(&settings).expect("settings.json as dir");
 
@@ -7512,7 +7514,7 @@ fn switch_off_also_deletes_stale_oauth_account_block() {
     };
     save_app_state(&config.state).expect("persist state");
 
-    let (config, ()) = through_handle(config, |h| switch_off(h).expect("switch_off"));
+    let (config, _departed) = through_handle(config, |h| switch_off(h).expect("switch_off"));
 
     assert!(config.state.active_profile.is_none());
     let after: serde_json::Value =
@@ -7718,7 +7720,7 @@ fn switch_off_on_diverged_file_keeps_profile_snapshot_and_drops_login() {
     };
     save_app_state(&config.state).expect("persist state");
 
-    let (config, ()) = through_handle(config, |h| switch_off(h).expect("switch_off"));
+    let (config, _departed) = through_handle(config, |h| switch_off(h).expect("switch_off"));
 
     assert!(config.state.active_profile.is_none());
     assert!(
@@ -17414,7 +17416,11 @@ fn a_cover_landed_from_switched_off_comes_back_on_switch_away() {
     let mut config = crate::profile::load_config().expect("read");
     assert!(switch_profile_locked(&mut config, &a).is_ok());
     seed_user_endpoint();
-    assert!(switch_off_locked(&mut config).expect("switch off"));
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some()
+    );
     edit_profile_env(&mut config, &b, |e| {
         e.insert("ENDPOINT".to_string(), "mine".to_string());
     })
@@ -17580,7 +17586,11 @@ fn deleting_a_switched_off_coverer_gives_the_user_value_back() {
     })
     .expect("edit active a");
     assert_eq!(live_endpoint().as_deref(), Some("mine"), "a covers");
-    assert!(switch_off_locked(&mut config).expect("switch off"));
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some()
+    );
     let rotation = crate::actions::rotation_guard_for_mutation(&a).expect("rotation guard");
     delete_profile(&mut config, &a, false, &rotation).expect("delete a");
     drop(rotation);
@@ -17656,7 +17666,11 @@ fn a_switch_from_off_keeps_a_user_key_no_account_ever_applied() {
         e.insert("ENDPOINT".to_string(), "mine".to_string());
     })
     .expect("edit inactive b");
-    assert!(switch_off_locked(&mut config).expect("switch off"));
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some()
+    );
     assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
     assert_eq!(
         live_endpoint().as_deref(),
@@ -17810,7 +17824,7 @@ fn a_cover_from_before_the_record_is_never_saved_as_the_users_value() {
     );
     assert_eq!(
         base_env_record()["v"],
-        serde_json::json!(1),
+        serde_json::json!(2),
         "the first apply after the upgrade stamps the record"
     );
     assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
@@ -17848,7 +17862,11 @@ fn two_accounts_covering_one_key_in_turn_give_the_users_value_back() {
     let mut config = crate::profile::load_config().expect("read");
     assert!(switch_profile_locked(&mut config, &a).is_ok());
     seed_user_endpoint();
-    assert!(switch_off_locked(&mut config).expect("switch off"));
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some()
+    );
     for (name, value) in [(&a, "a-value"), (&b, "b-value")] {
         edit_profile_env(&mut config, name, |e| {
             e.insert("ENDPOINT".to_string(), value.to_string());
@@ -17991,7 +18009,7 @@ fn the_first_settings_apply_stamps_the_record_and_keeps_it_while_empty() {
     assert!(switch_profile_locked(&mut config, &a).is_ok());
     assert_eq!(
         base_env_record(),
-        serde_json::json!({ "v": 1, "active": "a", "keys": {} }),
+        serde_json::json!({ "v": 2, "active": "a", "keys": {}, "models": {}, "marker": "a" }),
         "stamped at the first apply, naming the account it saw active"
     );
     seed_user_endpoint();
@@ -18006,7 +18024,7 @@ fn the_first_settings_apply_stamps_the_record_and_keeps_it_while_empty() {
     assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
     assert_eq!(
         base_env_record(),
-        serde_json::json!({ "v": 1, "active": "b", "keys": {} }),
+        serde_json::json!({ "v": 2, "active": "b", "keys": {}, "models": {}, "marker": "b" }),
         "the last entry retired, the stamp stays"
     );
 }
@@ -18025,7 +18043,11 @@ fn an_unrelated_unreadable_account_never_takes_the_users_key_from_off() {
         e.insert("ENDPOINT".to_string(), "mine".to_string());
     })
     .expect("edit inactive b");
-    assert!(switch_off_locked(&mut config).expect("switch off"));
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some()
+    );
     std::fs::write(
         crate::profile::profile_subpath(&c, "config.toml").expect("c's config path"),
         "not = [toml",
@@ -18073,7 +18095,11 @@ fn a_switch_from_off_onto_an_account_holding_the_users_value_keeps_it() {
         e.insert("ENDPOINT".to_string(), "user".to_string());
     })
     .expect("edit inactive b");
-    assert!(switch_off_locked(&mut config).expect("switch off"));
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some()
+    );
     assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
     assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
     assert_eq!(live_endpoint().as_deref(), Some("user"));
@@ -18126,7 +18152,11 @@ fn switching_off_gives_the_users_value_back() {
     })
     .expect("edit active a");
     assert_eq!(live_endpoint().as_deref(), Some("mine"), "a covers");
-    assert!(switch_off_locked(&mut config).expect("switch off"));
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some()
+    );
     assert_eq!(live_endpoint().as_deref(), Some("user"));
     assert!(!base_env_record_names("ENDPOINT"), "the entry retires");
 }
@@ -18234,7 +18264,11 @@ fn switching_off_drops_an_env_key_a_profile_field_sets() {
         Some("a-token"),
         "control: a's token is live"
     );
-    assert!(switch_off_locked(&mut config).expect("switch off"));
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some()
+    );
     assert_eq!(live_settings()["env"].get("ANTHROPIC_AUTH_TOKEN"), None);
 }
 
@@ -18302,7 +18336,11 @@ fn a_torn_record_never_keeps_an_account_active_through_a_switch_off() {
         "control: a is linked"
     );
     std::fs::write(base_env_path(), "{ torn").expect("tear the record");
-    assert!(switch_off_locked(&mut config).expect("the switch-off lands"));
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("the switch-off lands")
+            .is_some()
+    );
     assert_switched_off();
     assert_eq!(live_endpoint().as_deref(), Some("mine"));
     assert_eq!(
@@ -18327,7 +18365,11 @@ fn a_malformed_settings_file_never_keeps_an_account_active_through_a_switch_off(
     .expect("edit active a");
     let path = crate::claude::claude_settings_path().expect("settings path");
     std::fs::write(&path, "{ \"env\": { \"ENDPOINT\": \"mine\", } }").expect("break settings");
-    assert!(switch_off_locked(&mut config).expect("the switch-off lands"));
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("the switch-off lands")
+            .is_some()
+    );
     assert_switched_off();
     assert_eq!(
         std::fs::read_to_string(&path).expect("read settings"),
@@ -18363,12 +18405,16 @@ fn a_switch_off_that_cannot_put_back_the_values_logs_one_line() {
     );
     let lines = crate::logline::LogLines::new();
     let _capture = lines.capture_here();
-    assert!(switch_off_locked(&mut config).expect("the switch-off lands"));
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("the switch-off lands")
+            .is_some()
+    );
     assert_eq!(
         lines.snapshot(),
         [format!(
-            "clauth: switched off, but could not put back the settings.json values a's \
-             [env] keys covered: {read_error:#}; the next switch that lands puts them back"
+            "clauth: switched off, but could not put back the settings.json values a \
+             covered: {read_error:#}; the next switch that lands puts them back"
         )],
         "one line, naming the account and the read failure"
     );
@@ -18392,7 +18438,11 @@ fn the_next_switch_puts_back_what_a_failed_switch_off_could_not() {
     let path = crate::claude::claude_settings_path().expect("settings path");
     let good = std::fs::read(&path).expect("read settings");
     std::fs::write(&path, "{ broken").expect("break settings");
-    assert!(switch_off_locked(&mut config).expect("the switch-off lands"));
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("the switch-off lands")
+            .is_some()
+    );
     assert_switched_off();
     std::fs::write(&path, &good).expect("the user repairs settings");
     assert_eq!(
@@ -19227,7 +19277,11 @@ fn a_switch_off_clears_an_account_a_peer_switched_on_meanwhile() {
     let _home = HomeSandbox::new();
     let (_a, b) = seed_two_captured();
     let mut peer = crate::profile::load_config().expect("peer read");
-    assert!(switch_off_locked(&mut peer).expect("peer switch-off"));
+    assert!(
+        switch_off_locked(&mut peer)
+            .expect("peer switch-off")
+            .is_some()
+    );
     let mut stale = crate::profile::load_config().expect("stale read");
     assert_eq!(
         stale.state.active_profile, None,
@@ -19236,7 +19290,7 @@ fn a_switch_off_clears_an_account_a_peer_switched_on_meanwhile() {
     let mut peer = crate::profile::load_config().expect("peer read");
     assert!(switch_profile_locked(&mut peer, &b).expect("peer switch on"));
     assert!(
-        switch_off_locked(&mut stale).expect("switch off"),
+        switch_off_locked(&mut stale).expect("switch off").is_some(),
         "the switch-off runs"
     );
     assert_eq!(
@@ -20490,10 +20544,11 @@ fn capture_current_login_decides_activation_off_the_fresh_marker() {
 
 /// Every `save_app_state(` call under `src/` is pinned to its file: only
 /// `profile.rs` (the fresh-save helper's two internal calls), `actions.rs` (the
-/// fresh-read save legs) and `testutil.rs` (fixtures) may save whole state. A
-/// call anywhere else — a TUI site reverting to `save_app_state(&cfg.state)`
-/// included — reds here. A call spelled through a `use .. as` alias is the known
-/// residual, as in the keychain-budget scan.
+/// fresh-read save legs, the first-account create's refusal leg that keeps a
+/// refused create registered included) and `testutil.rs` (fixtures) may save
+/// whole state. A call anywhere else — a TUI site reverting to
+/// `save_app_state(&cfg.state)` included — reds here. A call spelled through a
+/// `use .. as` alias is the known residual, as in the keychain-budget scan.
 #[test]
 fn every_save_app_state_call_under_src_is_a_known_site() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -20530,13 +20585,326 @@ fn every_save_app_state_call_under_src_is_a_known_site() {
     assert_eq!(
         sites,
         std::collections::BTreeMap::from([
-            ("actions.rs".to_string(), 15),
+            ("actions.rs".to_string(), 16),
             ("profile.rs".to_string(), 2),
-            ("testutil.rs".to_string(), 3),
+            ("testutil.rs".to_string(), 4),
         ]),
         "a save_app_state call outside its known files: only the fresh-save helper, \
          the actions.rs fresh-read legs and test fixtures may save whole state"
     );
+}
+
+/// Every call under `src/` to a writer of the live credentials link, its
+/// Keychain mirror or the active marker sits at a known site, classed below by
+/// whether a live apply follows it and, where one does, the refusal that
+/// precedes it. A new call site — a TUI arm relinking without its refusal
+/// included — reds here until it is classed. Three call shapes are cut from the
+/// scan: one spelled through a `use .. as` alias; one after a `//` inside a
+/// string on its line (a URL), as in the save_app_state scan; and one reached
+/// through a local binding or function pointer (`let f = keychain_install;
+/// f(..)`, `.map(link_profile_credentials)`), which carries no `name(` to match.
+///
+/// A live apply follows, and the refusal precedes the move:
+/// - `actions.rs` `switch_profile_locked_with`: `install_credentials` and
+///   `force_install_credentials`, after `refuse_live_apply_before_credentials`
+///   opens the hold.
+/// - `actions.rs` `switch_profile_discard_gated` (`force_link_profile_credentials`)
+///   and `switch_profile_reconciled_for_gated` (`force_link_profile_credentials`
+///   twice): the same pre-check before the switch's force-link; the reconciled
+///   `SavedIntoActive` arm's force-link has no settings apply after it.
+/// - `actions.rs` `finish_switch` (`set_active` twice): the switch's landing
+///   after its own apply, pre-checked before the install.
+/// - `actions.rs` `activate_first_account` (`link_profile_credentials`,
+///   `set_active`): the create's pre-check before the link.
+/// - `actions.rs` `overwrite_captured_profile_held`: the active-none arm's
+///   `link_profile_credentials` + `set_active`, the `was_active` arm's
+///   `force_link_profile_credentials`, and the deactivate block's
+///   `detach_credentials_link` + `set_active` (the clear, and the arm's
+///   landing), each pre-checked first.
+/// - `actions.rs` `delete_profile_inner` (`clear_claude_credentials`): the
+///   blanking apply's build refusal precedes it.
+/// - `tui/app.rs` `commit_capture_name` (`detach_credentials_link`,
+///   `set_active`), `land_adopted_divergence` (`force_link_profile_credentials`)
+///   and `activate_adopted` (`set_active`): the torn-record pre-check precedes
+///   the capture's detach and the adoption's activation.
+///
+/// A put-back follows, and owes no pre-check:
+/// - the switch-off (`actions.rs` `switch_off_locked`: `clear_claude_credentials`,
+///   `set_active` twice, `mirror_active_on_disk`): `release_saved_base_env`
+///   runs after them, writes no model key (it filters every model env key
+///   out), and logs its own torn-record refusal instead of returning it, so
+///   nothing before the moves can refuse this flow.
+///
+/// No live apply follows:
+/// - blanking and rollback: `actions.rs` `clear_profile_credentials`,
+///   `undo_unregistered_create`;
+/// - the relinks: `actions.rs` `rename_profile`, `relink_login_saved_elsewhere`,
+///   `repoint_link_into_moved_dir`, `while_disk_names_active`,
+///   `switch_profile_cli`, `switch_profile_noninteractive`; `tui/app.rs`
+///   `switch_to`, `perform_clear_session_token`, `relink_at_boot`,
+///   `run_discard_divergence`, `run_divergence_choice`, `start_rolling_switch`,
+///   `run_body` (shutdown); `claude.rs` `adopt_first_login`; `daemon/mod.rs`
+///   `boot`; `main.rs` `clear_after_persist`, `cmd_rolling_token`,
+///   `cmd_static_token`; `oauth.rs` `try_adopt_live_rotation`; `runtime.rs`
+///   `relink_to_canonical`;
+/// - the marker views that mirror memory alone, wherever they sit: `actions.rs`
+///   `mirror_active_on_disk` and its callers' own calls in the three switch
+///   flavors (at the top of each, before its pre-check) and in
+///   `outgoing_env_keys_with_marker_cleared`;
+/// - the delete's and the rename's marker writes: `profile.rs` `remove` (the
+///   delete's marker clear, reached through `delete_profile_inner`'s save after
+///   its pre-checked blanking apply) and `rename_all_occurrences` (the rename's
+///   marker move, reached through `rename_profile`'s save, which no apply
+///   follows);
+/// - an account's own login mirrored after a rotation: `oauth.rs`
+///   `land_pair_with` (twice) and `restamp_rolling_token`, whose rotations
+///   write no settings;
+/// - a `clauth start` session's own Keychain item, not the live slot's mirror:
+///   `runtime.rs` `run_swap_item_legs`, `seed_session_keychain_item` and
+///   `retry_seeded_keychain_item` (`keychain_mirror_source_for_config_dir`),
+///   which write the session's copy and never the live `settings.json`;
+/// - the writers' own bodies: `claude.rs` `link_profile_credentials` and
+///   `force_link_profile_credentials` (their `keychain_mirror_source`, after
+///   the pre-check that guards the flow's link call), `clear_claude_credentials`,
+///   `keychain_mirror_source` (its `keychain_install` and `keychain_sign_out`),
+///   `restore_bare_item` (its `keychain_sign_out` and `keychain_mirror_source`)
+///   and `keychain_mirror_source_for_config_dir`
+///   (`keychain_install_for_config_dir`); `harness.rs`'s engine impls; and the
+///   `testutil.rs` fixture;
+/// - the codex marker, which no claude settings apply follows: `actions.rs`
+///   `switch_codex_profile_from` and `usage/scheduler.rs`
+///   `apply_codex_switch_leased`.
+///
+/// Out of the scanned set: `create_symlink`, the link primitive (its
+/// credential-link call sits inside `claude.rs` `publish_credential_link`, and
+/// its other call, `runtime.rs` `reconcile_credentials`, links a `clauth start`
+/// session's own `.credentials.json`); and a session's other namespaced-item
+/// writers — `keychain_sign_out_for_config_dir`,
+/// `keychain_hand_off_for_config_dir`, `repoint_config_dir_item_bearer` and
+/// `salvage_delete_namespaced_item` — which delete, carry or repoint that
+/// session's item and never the live slot's mirror. The per-session install
+/// (`keychain_install_for_config_dir`) is in as the write half of the same
+/// login, under CC's per-config-dir service.
+#[test]
+fn every_credential_link_and_marker_writer_call_under_src_is_a_known_site() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let files = crate::testutil::rs_files(&src);
+    assert!(
+        files.len() > 10,
+        "the scan found {} files under src/ — it is not reading the crate",
+        files.len()
+    );
+    let mut sites: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for file in &files {
+        let text = std::fs::read_to_string(file).expect("read a source file");
+        let rel = file
+            .strip_prefix(&src)
+            .expect("a file under src/")
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        for (site, n) in credential_writer_sites_in(&rel, &text) {
+            *sites.entry(site).or_default() += n;
+        }
+    }
+    assert_eq!(
+        sites,
+        known_credential_writer_sites(),
+        "a credential-link, Keychain-mirror or active-marker writer call outside its known \
+         sites: class each new site here with whether a live apply follows and its refusal"
+    );
+    // The scan itself: a synthetic call it must flag, a commented one it must
+    // not, or a stub reading nothing could keep the table green.
+    assert_eq!(
+        credential_writer_sites_in(
+            "synthetic.rs",
+            "fn known() {\n    link_profile_credentials(&name)?;\n}\n\
+             // detach_credentials_link() in a comment is not a call\n\
+             fn idle() {}\n",
+        ),
+        std::collections::BTreeMap::from([(
+            "synthetic.rs::known::link_profile_credentials".to_string(),
+            1,
+        )]),
+        "the scan must flag a real call and skip a commented one"
+    );
+}
+
+/// The writer names the credential-link and marker guard scans.
+const CREDENTIAL_LINK_WRITERS: &[&str] = &[
+    "link_profile_credentials",
+    "force_link_profile_credentials",
+    "install_credentials",
+    "force_install_credentials",
+    "detach_credentials_link",
+    "clear_claude_credentials",
+    "set_active",
+    "mirror_active_on_disk",
+    "publish_credential_link",
+    "keychain_sign_out",
+    "keychain_install",
+    "keychain_install_for_config_dir",
+    "keychain_mirror_rotation",
+    "keychain_mirror_source",
+    "keychain_mirror_source_for_config_dir",
+];
+
+/// Every credential-link, Keychain-mirror and active-marker writer call in
+/// `text`, keyed `"<file>::<enclosing fn>::<writer>"` with its count.
+fn credential_writer_sites_in(rel: &str, text: &str) -> std::collections::BTreeMap<String, usize> {
+    let mut out: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut enclosing = String::from("<top>");
+    for line in text.lines() {
+        if let Some(name) = fn_name_on(line) {
+            enclosing = name.to_string();
+        }
+        let code = line.split("//").next().unwrap_or_default();
+        let trimmed = code.trim_start();
+        if trimmed.starts_with("use ")
+            || trimmed.starts_with("pub(crate) use ")
+            || trimmed.starts_with("pub use ")
+        {
+            continue;
+        }
+        for writer in CREDENTIAL_LINK_WRITERS {
+            let needle = format!("{writer}(");
+            let mut from = 0;
+            while let Some(at) = code[from..].find(&needle) {
+                let pos = from + at;
+                from = pos + 1;
+                if pos > 0 {
+                    let before = code.as_bytes()[pos - 1];
+                    if before == b'_' || before.is_ascii_alphanumeric() {
+                        continue;
+                    }
+                }
+                if code[..pos].trim_end().ends_with("fn") {
+                    continue;
+                }
+                *out.entry(format!("{rel}::{enclosing}::{writer}"))
+                    .or_default() += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The name on a `fn <name>` line (a visibility qualifier, `const`, `async` and
+/// `unsafe` allowed before it), if the code line is one.
+fn fn_name_on(code: &str) -> Option<&str> {
+    let mut rest = code.trim_start();
+    if let Some(after) = rest.strip_prefix("pub") {
+        if let Some(after) = after.strip_prefix('(') {
+            let close = after.find(')')?;
+            rest = after[close + 1..].trim_start();
+        } else if after.starts_with(char::is_whitespace) {
+            rest = after.trim_start();
+        } else {
+            return None;
+        }
+    }
+    for keyword in ["const", "async", "unsafe"] {
+        if let Some(after) = rest.strip_prefix(keyword)
+            && after.starts_with(char::is_whitespace)
+        {
+            rest = after.trim_start();
+        }
+    }
+    let rest = rest.strip_prefix("fn")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
+/// The classed site table [`every_credential_link_and_marker_writer_call_under_src_is_a_known_site`]
+/// pins: one row per enclosing function and writer, counts where one function
+/// calls the same writer twice.
+fn known_credential_writer_sites() -> std::collections::BTreeMap<String, usize> {
+    r"
+actions.rs::activate_first_account::link_profile_credentials 1
+actions.rs::activate_first_account::set_active 1
+actions.rs::clear_profile_credentials::clear_claude_credentials 1
+actions.rs::clear_profile_credentials::set_active 1
+actions.rs::delete_profile_inner::clear_claude_credentials 1
+actions.rs::finish_switch::set_active 2
+actions.rs::mirror_active_on_disk::set_active 1
+actions.rs::outgoing_env_keys_with_marker_cleared::set_active 1
+actions.rs::overwrite_captured_profile_held::detach_credentials_link 1
+actions.rs::overwrite_captured_profile_held::force_link_profile_credentials 1
+actions.rs::overwrite_captured_profile_held::link_profile_credentials 1
+actions.rs::overwrite_captured_profile_held::set_active 2
+actions.rs::relink_login_saved_elsewhere::force_link_profile_credentials 1
+actions.rs::rename_profile::link_profile_credentials 1
+actions.rs::repoint_link_into_moved_dir::publish_credential_link 1
+actions.rs::switch_codex_profile_from::set_active 1
+actions.rs::switch_off_locked::clear_claude_credentials 1
+actions.rs::switch_off_locked::mirror_active_on_disk 1
+actions.rs::switch_off_locked::set_active 2
+actions.rs::switch_profile_cli::mirror_active_on_disk 2
+actions.rs::switch_profile_discard_gated::force_link_profile_credentials 1
+actions.rs::switch_profile_discard_gated::mirror_active_on_disk 1
+actions.rs::switch_profile_locked_with::force_install_credentials 1
+actions.rs::switch_profile_locked_with::install_credentials 1
+actions.rs::switch_profile_locked_with::mirror_active_on_disk 1
+actions.rs::switch_profile_noninteractive::mirror_active_on_disk 2
+actions.rs::switch_profile_reconciled_for_gated::force_link_profile_credentials 2
+actions.rs::switch_profile_reconciled_for_gated::mirror_active_on_disk 1
+actions.rs::undo_unregistered_create::detach_credentials_link 1
+actions.rs::while_disk_names_active::mirror_active_on_disk 1
+claude.rs::adopt_first_login::force_link_profile_credentials 1
+claude.rs::clear_claude_credentials::keychain_sign_out 1
+claude.rs::force_link_profile_credentials::keychain_mirror_source 1
+claude.rs::force_link_profile_credentials::publish_credential_link 1
+claude.rs::keychain_mirror_source::keychain_install 1
+claude.rs::keychain_mirror_source::keychain_sign_out 1
+claude.rs::keychain_mirror_source_for_config_dir::keychain_install_for_config_dir 1
+claude.rs::link_profile_credentials::keychain_mirror_source 1
+claude.rs::link_profile_credentials::publish_credential_link 1
+claude.rs::restore_bare_item::keychain_mirror_source 1
+claude.rs::restore_bare_item::keychain_sign_out 1
+daemon/mod.rs::boot::link_profile_credentials 1
+harness.rs::force_install_credentials::force_link_profile_credentials 1
+harness.rs::force_install_credentials::install_credentials 1
+harness.rs::install_credentials::link_profile_credentials 1
+main.rs::clear_after_persist::force_link_profile_credentials 1
+main.rs::cmd_rolling_token::force_link_profile_credentials 1
+main.rs::cmd_static_token::force_link_profile_credentials 1
+oauth.rs::land_pair_with::keychain_mirror_rotation 2
+oauth.rs::restamp_rolling_token::keychain_mirror_rotation 1
+oauth.rs::try_adopt_live_rotation::force_link_profile_credentials 1
+profile.rs::remove::set_active 1
+profile.rs::rename_all_occurrences::set_active 1
+runtime.rs::relink_to_canonical::publish_credential_link 1
+runtime.rs::retry_seeded_keychain_item::keychain_mirror_source_for_config_dir 1
+runtime.rs::run_swap_item_legs::keychain_mirror_source_for_config_dir 1
+runtime.rs::seed_session_keychain_item::keychain_mirror_source_for_config_dir 1
+testutil.rs::keyless_walk_fixture::force_link_profile_credentials 1
+tui/app.rs::activate_adopted::set_active 1
+tui/app.rs::commit_capture_name::detach_credentials_link 1
+tui/app.rs::commit_capture_name::set_active 1
+tui/app.rs::land_adopted_divergence::force_link_profile_credentials 1
+tui/app.rs::perform_clear_session_token::force_link_profile_credentials 1
+tui/app.rs::relink_at_boot::link_profile_credentials 1
+tui/app.rs::run_body::detach_credentials_link 1
+tui/app.rs::run_discard_divergence::force_link_profile_credentials 1
+tui/app.rs::run_divergence_choice::force_link_profile_credentials 1
+tui/app.rs::start_rolling_switch::force_link_profile_credentials 1
+tui/app.rs::switch_to::mirror_active_on_disk 1
+usage/scheduler.rs::apply_codex_switch_leased::set_active 1
+"
+    .lines()
+    .filter(|line| !line.trim().is_empty())
+    .map(|line| {
+        let (site, count) = line.rsplit_once(' ').expect("a site and its count");
+        (site.to_string(), count.parse().expect("a count"))
+    })
+    .collect()
 }
 
 /// `clear_profile_credentials` refuses an off-roster name even when a leftover
@@ -21043,7 +21411,11 @@ fn departed_account_keys_fixture() -> AppConfig {
     .expect("on roster");
     peer_switches_to(&b);
     let mut peer = crate::profile::load_config().expect("peer read");
-    assert!(switch_off_locked(&mut peer).expect("peer switch-off"));
+    assert!(
+        switch_off_locked(&mut peer)
+            .expect("peer switch-off")
+            .is_some()
+    );
     // The switch-off of a clauth that predates the record left b's key live.
     forget_base_env_record();
     set_live_env("B_KEY", Some("b-secret"));
@@ -23680,5 +24052,3226 @@ fn a_rename_of_a_record_with_no_directory_never_adopts_a_codex_store() {
             .collect::<Vec<_>>(),
         ["cd-old"],
         "the record keeps its name"
+    );
+}
+
+// ── model keys across a switch: clauth removes only what it wrote ───────────
+
+/// Every settings key a `[models]` row writes, with whether it rides `env`.
+const SWITCHED_MODEL_KEYS: [(&str, bool); 7] = [
+    ("model", false),
+    ("advisorModel", false),
+    ("ANTHROPIC_DEFAULT_OPUS_MODEL", true),
+    ("ANTHROPIC_DEFAULT_SONNET_MODEL", true),
+    ("ANTHROPIC_DEFAULT_HAIKU_MODEL", true),
+    ("ANTHROPIC_DEFAULT_FABLE_MODEL", true),
+    ("CLAUDE_CODE_SUBAGENT_MODEL", true),
+];
+
+/// Give `name` a row for every model key on disk, each `"{tag}-{key}"`.
+fn give_every_model_row(name: &crate::profile::ProfileName, tag: &str) {
+    crate::profile::update_profile_config(name, |p| {
+        let row = |key: &str| Some(format!("{tag}-{key}"));
+        let models = &mut p.models;
+        models.default = row("model");
+        models.advisor = row("advisorModel");
+        models.opus = row("ANTHROPIC_DEFAULT_OPUS_MODEL");
+        models.sonnet = row("ANTHROPIC_DEFAULT_SONNET_MODEL");
+        models.haiku = row("ANTHROPIC_DEFAULT_HAIKU_MODEL");
+        models.fable = row("ANTHROPIC_DEFAULT_FABLE_MODEL");
+        models.subagent = row("CLAUDE_CODE_SUBAGENT_MODEL");
+        Ok(())
+    })
+    .expect("edit rows")
+    .expect("on roster");
+}
+
+/// Each live model key's value, in [`SWITCHED_MODEL_KEYS`] order.
+fn live_models() -> Vec<Option<String>> {
+    let live = live_settings();
+    SWITCHED_MODEL_KEYS
+        .iter()
+        .map(|&(key, in_env)| {
+            let held = if in_env {
+                live["env"].get(key)
+            } else {
+                live.get(key)
+            };
+            held.and_then(|v| v.as_str()).map(str::to_string)
+        })
+        .collect()
+}
+
+fn models_tagged(tag: &str) -> Vec<Option<String>> {
+    SWITCHED_MODEL_KEYS
+        .iter()
+        .map(|(key, _)| Some(format!("{tag}-{key}")))
+        .collect()
+}
+
+/// Hand-edit one live model key, as a `/model` pick or an editor would.
+fn set_live_model(key: &str, value: &str) {
+    let in_env = SWITCHED_MODEL_KEYS
+        .iter()
+        .any(|&(model_key, in_env)| in_env && model_key == key);
+    if in_env {
+        set_live_env(key, Some(value));
+        return;
+    }
+    let path = crate::claude::claude_settings_path().expect("settings path");
+    let mut live = live_settings();
+    live[key] = serde_json::json!(value);
+    crate::profile::atomic_write(&path, serde_json::to_string(&live).expect("ser"))
+        .expect("hand-edit live settings");
+}
+
+/// Switch onto `rows` from `other` with clauth's apply behind it: the
+/// captures leave `rows` active without one.
+fn land_on_rows(
+    config: &mut AppConfig,
+    rows: &crate::profile::ProfileName,
+    other: &crate::profile::ProfileName,
+) {
+    assert!(switch_profile_locked(config, other).expect("switch away"));
+    assert!(switch_profile_locked(config, rows).expect("switch onto the rows"));
+}
+
+fn set_every_live_model(tag: &str) {
+    for (key, _) in SWITCHED_MODEL_KEYS {
+        set_live_model(key, &format!("{tag}-{key}"));
+    }
+}
+
+/// A preset's model ids written by a switch onto `a` leave on the switch to
+/// `b`, which has no rows, and come back with the switch to `a`.
+#[test]
+fn a_presets_model_ids_never_follow_a_switch_onto_an_account_without_rows() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_every_model_row(&a, "preset");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    assert_eq!(live_models(), models_tagged("preset"), "control: a's rows");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(live_models(), vec![None; 7], "a's ids leave with a");
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert_eq!(live_models(), models_tagged("preset"));
+}
+
+/// A model the user set (a `/model` pick, a hand edit) under every key
+/// survives a switch onto an account without rows, a row still writes over
+/// it, and the next switch puts the user's value back.
+#[test]
+fn a_model_the_user_set_survives_a_switch_and_a_row_still_overwrites_it() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_every_model_row(&a, "a");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    set_every_live_model("mine");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(
+        live_models(),
+        models_tagged("mine"),
+        "the user's values stay"
+    );
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert_eq!(live_models(), models_tagged("a"), "a's rows overwrite them");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(live_models(), models_tagged("mine"));
+}
+
+/// Clearing a row on the active account removes the value its row wrote and
+/// keeps one the user set under another key since.
+#[test]
+fn clearing_a_row_on_the_active_account_removes_only_what_the_row_wrote() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_every_model_row(&a, "a");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    set_live_model("CLAUDE_CODE_SUBAGENT_MODEL", "mine");
+    edit_profile_model(&mut config, &a, |m| {
+        m.default = None;
+        m.subagent = None;
+    })
+    .expect("clear two rows");
+    let live = live_models();
+    assert_eq!(live[0], None, "the `default` row's value leaves");
+    assert_eq!(
+        live[6].as_deref(),
+        Some("mine"),
+        "the user's subagent stays"
+    );
+    assert_eq!(
+        live[1].as_deref(),
+        Some("a-advisorModel"),
+        "a set row stays"
+    );
+}
+
+/// A model key an account's own `[env]` carries is judged by the same rule:
+/// its value leaves with the account, a value the user changed it to stays.
+#[test]
+fn an_env_carried_model_key_leaves_only_while_it_holds_the_accounts_value() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    crate::profile::update_profile_config(&a, |p| {
+        p.env.insert(
+            "CLAUDE_CODE_SUBAGENT_MODEL".to_string(),
+            "a-env".to_string(),
+        );
+        p.env.insert(
+            "ANTHROPIC_DEFAULT_OPUS_MODEL".to_string(),
+            "a-env".to_string(),
+        );
+        Ok(())
+    })
+    .expect("edit env")
+    .expect("on roster");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    set_live_model("CLAUDE_CODE_SUBAGENT_MODEL", "mine");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    let live = live_models();
+    assert_eq!(live[2], None, "a's unchanged `[env]` value leaves");
+    assert_eq!(live[6].as_deref(), Some("mine"), "the user's change stays");
+}
+
+/// The upgrade: a model key the record holds no entry for (no record at all,
+/// or one written before it recorded models) is clauth's when the outgoing
+/// account's own row is its value, and the user's otherwise.
+fn an_unrecorded_model_is_judged_by_the_outgoing_accounts_rows(forget: impl FnOnce()) {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_every_model_row(&a, "a");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    forget();
+    set_live_model("model", "pick");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    let mut expected = vec![None; 7];
+    expected[0] = Some("pick".to_string());
+    assert_eq!(live_models(), expected);
+    assert_eq!(
+        base_env_record()["models"],
+        serde_json::json!({}),
+        "the switch records models from now on"
+    );
+}
+
+#[test]
+fn with_no_record_an_upgrade_removes_only_the_outgoing_accounts_rows() {
+    an_unrecorded_model_is_judged_by_the_outgoing_accounts_rows(forget_base_env_record);
+}
+
+#[test]
+fn a_record_without_models_removes_only_the_outgoing_accounts_rows() {
+    an_unrecorded_model_is_judged_by_the_outgoing_accounts_rows(|| {
+        let mut record = base_env_record();
+        record
+            .as_object_mut()
+            .expect("record object")
+            .remove("models")
+            .expect("control: models recorded");
+        std::fs::write(base_env_path(), record.to_string()).expect("write record");
+    });
+}
+
+/// After a clauth that predates the model entries switched (the marker moved
+/// with no record), a live value equal to any account's own row is clauth's,
+/// and one no account writes stays the user's.
+#[test]
+fn an_older_clauths_switch_leaves_its_model_rows_clauths() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    let c = seed_third_captured();
+    give_every_model_row(&a, "a");
+    give_every_model_row(&c, "c");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    set_every_live_model("c");
+    set_live_model("advisorModel", "mine");
+    old_clauth_switches(&mut config, &c, None);
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    let mut expected = vec![None; 7];
+    expected[1] = Some("mine".to_string());
+    assert_eq!(live_models(), expected);
+}
+
+/// The upgrade's first removal, its live write failing: the record it
+/// pre-wrote already names the outgoing account's values it was removing, so
+/// the retry still reads them as clauth's though the record now holds models.
+#[test]
+fn a_failed_first_removal_after_the_upgrade_still_removes_on_the_retry() {
+    let home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_every_model_row(&a, "a");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    let mut record = base_env_record();
+    record
+        .as_object_mut()
+        .expect("record object")
+        .remove("models")
+        .expect("control: models recorded");
+    std::fs::write(base_env_path(), record.to_string()).expect("write record");
+    {
+        let _fault = crate::claude::FailLiveSettingsWrite::new(&home);
+        switch_profile_locked(&mut config, &b).expect_err("the live write fails");
+    }
+    assert_eq!(live_models(), models_tagged("a"), "control: nothing landed");
+    assert!(
+        base_env_record().get("models").is_some(),
+        "control: the pre-write recorded models"
+    );
+    config = crate::profile::load_config().expect("re-read");
+    assert!(switch_profile_locked(&mut config, &b).expect("retry"));
+    assert_eq!(live_models(), vec![None; 7]);
+}
+
+// ── a model value of the user's that a row replaced comes back ──────────────
+
+/// Leave the active account the way a switch-off does.
+fn switch_off_now(config: &mut AppConfig) {
+    assert!(switch_off_locked(config).expect("switch off").is_some());
+}
+
+/// Leave the active account for the account given, or for none.
+type Leave = fn(&mut AppConfig, &crate::profile::ProfileName);
+
+/// Each way of leaving the active account, by label: a switch onto the
+/// account given, and a switch-off.
+const LEAVES: [(&str, Leave); 2] = [
+    ("switch", |config, to| {
+        assert!(switch_profile_locked(config, to).expect("switch away"));
+    }),
+    ("switch-off", |config, _| switch_off_now(config)),
+];
+
+/// `a` (no rows) active over the user's own values under every model key
+/// (`mine-*`), with `b` holding rows `b-*`.
+fn the_users_models_on_a_with_rows_on_b() -> (
+    AppConfig,
+    crate::profile::ProfileName,
+    crate::profile::ProfileName,
+) {
+    let (a, b) = seed_two_captured();
+    give_every_model_row(&b, "b");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    set_every_live_model("mine");
+    (config, a, b)
+}
+
+/// A `/model` pick on an account without a `model` row, overwritten by a
+/// switch onto an account whose row sets it, is back once that account is
+/// left, by a switch or by a switch-off.
+#[test]
+fn a_model_pick_a_row_overwrote_comes_back_when_the_account_is_left() {
+    for (label, leave) in LEAVES {
+        let _home = HomeSandbox::new();
+        let (work, ds) = seed_two_captured();
+        crate::profile::update_profile_config(&ds, |p| {
+            p.models.default = Some("deepseek-v4-pro".to_string());
+            Ok(())
+        })
+        .expect("edit rows")
+        .expect("on roster");
+        let mut config = crate::profile::load_config().expect("read");
+        land_on_rows(&mut config, &work, &ds);
+        set_live_model("model", "opus-x");
+        assert!(switch_profile_locked(&mut config, &ds).expect("switch to ds"));
+        assert_eq!(
+            live_settings()["model"],
+            serde_json::json!("deepseek-v4-pro"),
+            "{label}: control: ds's row lands"
+        );
+        leave(&mut config, &work);
+        assert_eq!(
+            live_settings()["model"],
+            serde_json::json!("opus-x"),
+            "{label}: the pick is back"
+        );
+    }
+}
+
+/// Every model key's value of the user's comes back on a switch onto an
+/// account that leaves the key unset, and the entry that saved it retires.
+#[test]
+fn every_model_key_a_row_overwrote_comes_back_on_a_switch_away() {
+    let _home = HomeSandbox::new();
+    let (mut config, a, b) = the_users_models_on_a_with_rows_on_b();
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(live_models(), models_tagged("b"), "control: b's rows land");
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert_eq!(
+        live_models(),
+        models_tagged("mine"),
+        "the user's values are back"
+    );
+    assert_eq!(
+        base_env_record()["models"],
+        serde_json::json!({}),
+        "each entry retires with its put-back"
+    );
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert_eq!(
+        live_models(),
+        models_tagged("mine"),
+        "the values come back again after a second cover"
+    );
+}
+
+/// A model key an account's `[env]` carries saves the user's value it writes
+/// over too, and gives it back when the account is left, by a switch or by a
+/// switch-off.
+#[test]
+fn a_model_value_an_env_entry_overwrote_comes_back_when_the_account_is_left() {
+    for (label, leave) in LEAVES {
+        let _home = HomeSandbox::new();
+        let (a, b) = seed_two_captured();
+        crate::profile::update_profile_config(&b, |p| {
+            p.env.insert(
+                "ANTHROPIC_DEFAULT_OPUS_MODEL".to_string(),
+                "b-env".to_string(),
+            );
+            Ok(())
+        })
+        .expect("edit env")
+        .expect("on roster");
+        let mut config = crate::profile::load_config().expect("read");
+        land_on_rows(&mut config, &a, &b);
+        set_live_model("ANTHROPIC_DEFAULT_OPUS_MODEL", "mine");
+        assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+        assert_eq!(
+            live_models()[2].as_deref(),
+            Some("b-env"),
+            "{label}: control: b's `[env]` value lands"
+        );
+        leave(&mut config, &a);
+        assert_eq!(live_models()[2].as_deref(), Some("mine"), "{label}");
+    }
+}
+
+/// A switch-off puts back the user's value under every model key a row
+/// replaced; the next switch then reads it as the user's.
+#[test]
+fn a_switch_off_puts_back_every_model_key_a_row_overwrote() {
+    let _home = HomeSandbox::new();
+    let (mut config, a, b) = the_users_models_on_a_with_rows_on_b();
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    switch_off_now(&mut config);
+    assert_eq!(
+        live_models(),
+        models_tagged("mine"),
+        "the user's values are back"
+    );
+    assert_eq!(base_env_record()["models"], serde_json::json!({}));
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert_eq!(live_models(), models_tagged("mine"), "and stay the user's");
+}
+
+/// The record saves the user's replaced value raw, as the key's `base`, and
+/// clauth's own value only as the digest of its JSON form.
+#[test]
+fn the_record_saves_a_replaced_model_value_raw_and_clauths_as_a_digest() {
+    let _home = HomeSandbox::new();
+    let (mut config, _a, b) = the_users_models_on_a_with_rows_on_b();
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    let record = base_env_record();
+    assert_eq!(
+        record["models"]["model"],
+        serde_json::json!({
+            "wrote": "c8215e71638fa79c9ff309850e1048dcf6ecfd7532794503defe637d907e7a70",
+            "base": "mine-model",
+        }),
+        "the digest of `\"b-model\"` and the user's raw value"
+    );
+    for (key, _) in SWITCHED_MODEL_KEYS {
+        assert_eq!(
+            record["models"][key]["base"],
+            serde_json::json!(format!("mine-{key}")),
+            "{key}"
+        );
+    }
+    let bytes = std::fs::read_to_string(base_env_path()).expect("read the record");
+    assert!(
+        !bytes.contains("b-"),
+        "no value clauth wrote lands raw: {bytes}"
+    );
+}
+
+/// A value the user changed or deleted while a row's value was live stays as
+/// the user left it on the way out, and the saved value goes with the entry.
+#[test]
+fn a_model_value_the_user_changed_while_covered_stays_and_the_saved_one_goes() {
+    for (label, leave) in LEAVES {
+        let _home = HomeSandbox::new();
+        let (mut config, a, b) = the_users_models_on_a_with_rows_on_b();
+        assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+        set_live_model("model", "edited");
+        set_live_env("CLAUDE_CODE_SUBAGENT_MODEL", None);
+        leave(&mut config, &a);
+        let mut expected = models_tagged("mine");
+        expected[0] = Some("edited".to_string());
+        expected[6] = None;
+        assert_eq!(live_models(), expected, "{label}");
+        assert_eq!(
+            base_env_record()["models"].get("model"),
+            None,
+            "{label}: the changed key's entry retires"
+        );
+        assert_eq!(
+            base_env_record()["models"].get("CLAUDE_CODE_SUBAGENT_MODEL"),
+            None,
+            "{label}: the deleted key's entry retires"
+        );
+    }
+
+    let _home = HomeSandbox::new();
+    let (mut config, a, b) = the_users_models_on_a_with_rows_on_b();
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    set_live_env("CLAUDE_CODE_SUBAGENT_MODEL", None);
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert_eq!(
+        live_models()[6],
+        None,
+        "the saved subagent never comes back after the user's deletion"
+    );
+}
+
+/// A switch onto a third account whose rows also write the keys keeps the
+/// user's value as the saved one, never `b`'s: leaving `c` gives it back.
+#[test]
+fn a_second_covering_account_keeps_the_users_saved_model_values() {
+    let _home = HomeSandbox::new();
+    let (_, a, b) = the_users_models_on_a_with_rows_on_b();
+    let c = seed_third_captured();
+    give_every_model_row(&c, "c");
+    let mut config = crate::profile::load_config().expect("re-read");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert!(switch_profile_locked(&mut config, &c).expect("switch to c"));
+    assert_eq!(live_models(), models_tagged("c"), "control: c's rows land");
+    assert_eq!(
+        base_env_record()["models"]["model"]["base"],
+        serde_json::json!("mine-model"),
+        "the saved value is still the user's"
+    );
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert_eq!(live_models(), models_tagged("mine"));
+}
+
+/// Deleting the active account gives back the user's values its rows
+/// replaced, as a switch away does.
+#[test]
+fn deleting_the_active_account_gives_back_the_model_values_its_rows_replaced() {
+    let _home = HomeSandbox::new();
+    let (mut config, _a, b) = the_users_models_on_a_with_rows_on_b();
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    let rotation = crate::actions::rotation_guard_for_mutation(&b).expect("rotation guard");
+    delete_profile(&mut config, &b, false, &rotation).expect("delete b");
+    drop(rotation);
+    assert_eq!(live_models(), models_tagged("mine"));
+}
+
+/// An edit of the active account's rows follows the same rules: a cleared
+/// row gives back the user's value it replaced, a changed row keeps it saved,
+/// and a row set over the user's value saves it.
+#[test]
+fn an_edit_of_the_active_accounts_rows_keeps_and_gives_back_the_users_model_values() {
+    let _home = HomeSandbox::new();
+    let (mut config, a, b) = the_users_models_on_a_with_rows_on_b();
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    edit_profile_model(&mut config, &b, |models| {
+        models.default = None;
+        models.opus = Some("b-new".to_string());
+    })
+    .expect("edit b's rows");
+    let mut expected = models_tagged("b");
+    expected[0] = Some("mine-model".to_string());
+    expected[2] = Some("b-new".to_string());
+    assert_eq!(
+        live_models(),
+        expected,
+        "the cleared row gives the value back"
+    );
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert_eq!(
+        live_models(),
+        models_tagged("mine"),
+        "the changed row's saved value comes back on the switch away"
+    );
+
+    edit_profile_model(&mut config, &a, |models| {
+        models.default = Some("a-row".to_string());
+    })
+    .expect("set a row on a");
+    assert_eq!(live_settings()["model"], serde_json::json!("a-row"));
+    edit_profile_model(&mut config, &a, |models| models.default = None).expect("clear it");
+    assert_eq!(
+        live_settings()["model"],
+        serde_json::json!("mine-model"),
+        "the row set over the user's value gave it back"
+    );
+}
+
+/// After a marker move no save saw, a live value some account's row holds is
+/// clauth's, so the next cover saves nothing for it; any other value is the
+/// user's and is saved.
+#[test]
+fn after_a_move_no_save_saw_only_a_value_no_account_holds_is_saved() {
+    let _home = HomeSandbox::new();
+    let (_, a, b) = the_users_models_on_a_with_rows_on_b();
+    let c = seed_third_captured();
+    give_every_model_row(&c, "c");
+    let mut config = crate::profile::load_config().expect("re-read");
+    set_every_live_model("c");
+    set_live_model("advisorModel", "theirs");
+    old_clauth_switches(&mut config, &c, None);
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(live_models(), models_tagged("b"), "control: b's rows land");
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    let mut expected = vec![None; 7];
+    expected[1] = Some("theirs".to_string());
+    assert_eq!(
+        live_models(),
+        expected,
+        "c's values leave as clauth's, the value no account holds comes back"
+    );
+}
+
+/// After a marker move no save saw, a value the record names as clauth's
+/// saves nothing either: the switch away removes the row's value.
+#[test]
+fn after_a_move_no_save_saw_a_value_the_record_names_saves_nothing() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    let c = seed_third_captured();
+    give_every_model_row(&b, "b");
+    give_every_model_row(&c, "c");
+    let mut config = crate::profile::load_config().expect("read");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    crate::profile::update_profile_config(&b, |p| {
+        p.models = crate::profile::ModelSettings::default();
+        Ok(())
+    })
+    .expect("drop b's rows by hand")
+    .expect("on roster");
+    old_clauth_switches(&mut config, &a, None);
+    assert!(switch_profile_locked(&mut config, &c).expect("switch to c"));
+    assert_eq!(
+        base_env_record()["models"]["model"].get("base"),
+        None,
+        "b's value only the record names saves no base"
+    );
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert_eq!(live_models(), vec![None; 7]);
+}
+
+/// After a marker move no save saw, a model key gone from the live file whose
+/// entry saved the user's value gets it back, as a covered `[env]` key does:
+/// a clauth that predates the record removes a model key on its way out.
+#[test]
+fn after_a_move_no_save_saw_a_deleted_model_key_gets_the_users_value_back() {
+    let _home = HomeSandbox::new();
+    let (_, a, b) = the_users_models_on_a_with_rows_on_b();
+    let c = seed_third_captured();
+    let mut config = crate::profile::load_config().expect("re-read");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    for (key, in_env) in SWITCHED_MODEL_KEYS {
+        if in_env {
+            set_live_env(key, None);
+        } else {
+            let path = crate::claude::claude_settings_path().expect("settings path");
+            let mut live = live_settings();
+            live.as_object_mut().expect("object").remove(key);
+            crate::profile::atomic_write(&path, live.to_string()).expect("remove by hand");
+        }
+    }
+    old_clauth_switches(&mut config, &a, None);
+    assert!(switch_profile_locked(&mut config, &c).expect("switch to c"));
+    assert_eq!(live_models(), models_tagged("mine"));
+}
+
+/// A put-back whose live write fails leaves the pre-write naming clauth's
+/// live value beside the saved one, so the retry still gives it back.
+#[test]
+fn a_failed_put_back_of_a_model_value_still_gives_it_back_on_the_retry() {
+    let home = HomeSandbox::new();
+    let (mut config, a, b) = the_users_models_on_a_with_rows_on_b();
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    {
+        let _fault = crate::claude::FailLiveSettingsWrite::new(&home);
+        switch_profile_locked(&mut config, &a).expect_err("the live write fails");
+    }
+    assert_eq!(live_models(), models_tagged("b"), "control: nothing landed");
+    config = crate::profile::load_config().expect("re-read");
+    assert!(switch_profile_locked(&mut config, &a).expect("retry"));
+    assert_eq!(live_models(), models_tagged("mine"));
+}
+
+/// A put-back after a marker move no save saw, whose live write fails, keeps
+/// the base beside clauth's live value in the pre-write, so the retry still
+/// gives the user's value back.
+#[test]
+fn a_failed_put_back_after_a_move_no_save_saw_still_gives_the_users_value_back() {
+    let home = HomeSandbox::new();
+    let (mut config, a, b) = the_users_models_on_a_with_rows_on_b();
+    let c = seed_third_captured();
+    give_every_model_row(&c, "c");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(live_models(), models_tagged("b"), "control: b's rows land");
+    set_every_live_model("c");
+    old_clauth_switches(&mut config, &c, None);
+    {
+        let _fault = crate::claude::FailLiveSettingsWrite::new(&home);
+        switch_profile_locked(&mut config, &a).expect_err("the live write fails");
+    }
+    assert_eq!(live_models(), models_tagged("c"), "control: nothing landed");
+    assert_eq!(
+        base_env_record()["models"]["model"]["base"],
+        serde_json::json!("mine-model"),
+        "the pre-write names clauth's value beside the user's base"
+    );
+    config = crate::profile::load_config().expect("re-read");
+    assert!(switch_profile_locked(&mut config, &a).expect("retry the switch to a"));
+    assert_eq!(
+        live_models(),
+        models_tagged("mine"),
+        "the retry still gives the user's values back"
+    );
+}
+
+/// A switch-off's put-back after a marker move no save saw, whose live write
+/// fails, keeps the base beside clauth's live value in the pre-write, so the
+/// retry still gives the user's value back.
+#[test]
+fn a_failed_switch_off_put_back_after_a_move_no_save_saw_still_gives_the_users_value_back() {
+    let home = HomeSandbox::new();
+    let (mut config, a, b) = the_users_models_on_a_with_rows_on_b();
+    let c = seed_third_captured();
+    give_every_model_row(&c, "c");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(live_models(), models_tagged("b"), "control: b's rows land");
+    set_every_live_model("c");
+    old_clauth_switches(&mut config, &c, None);
+    {
+        let _fault = crate::claude::FailLiveSettingsWrite::new(&home);
+        switch_off_now(&mut config);
+    }
+    assert_eq!(live_models(), models_tagged("c"), "control: nothing landed");
+    assert_eq!(
+        base_env_record()["models"]["model"]["base"],
+        serde_json::json!("mine-model"),
+        "the switch-off's pre-write keeps the base"
+    );
+    config = crate::profile::load_config().expect("re-read");
+    assert!(switch_profile_locked(&mut config, &a).expect("retry the switch to a"));
+    assert_eq!(
+        live_models(),
+        models_tagged("mine"),
+        "the retry gives the user's values back"
+    );
+}
+
+/// The first cover after the upgrade saves a value of the user's it writes
+/// over, and none equal to the row of the account the file was last written
+/// for, which is clauth's.
+#[test]
+fn the_first_cover_after_the_upgrade_saves_only_the_users_model_values() {
+    let got = UPGRADES.map(|(label, forget)| {
+        let _home = HomeSandbox::new();
+        let (a, b) = seed_two_captured();
+        let c = seed_third_captured();
+        give_every_model_row(&a, "a");
+        give_every_model_row(&b, "b");
+        let mut config = crate::profile::load_config().expect("read");
+        land_on_rows(&mut config, &a, &c);
+        set_live_model("advisorModel", "mine");
+        forget();
+        assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+        assert!(switch_profile_locked(&mut config, &c).expect("switch to c"));
+        (label, live_models())
+    });
+    let mut expected = vec![None; 7];
+    expected[1] = Some("mine".to_string());
+    assert_eq!(got, UPGRADES.map(|(label, _)| (label, expected.clone())));
+}
+
+/// A record whose model entries hold no saved value (one an earlier build
+/// wrote) reads as before: clauth's values leave and nothing comes back.
+#[test]
+fn a_record_without_saved_model_values_reads_as_before() {
+    let _home = HomeSandbox::new();
+    let (mut config, a, b) = the_users_models_on_a_with_rows_on_b();
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    let mut record = base_env_record();
+    for (_, entry) in record["models"]
+        .as_object_mut()
+        .expect("models recorded")
+        .iter_mut()
+    {
+        entry.as_object_mut().expect("entry object").remove("base");
+    }
+    std::fs::write(base_env_path(), record.to_string()).expect("write the record");
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert_eq!(live_models(), vec![None; 7]);
+}
+
+/// A switch-off that would put back a saved model value over a record that
+/// does not read lands, says it could not put the values back and leaves
+/// both files as they were; once the record is repaired the next switch
+/// gives the values back.
+#[test]
+fn a_switch_off_over_a_torn_record_with_a_live_model_key_says_so() {
+    let _home = HomeSandbox::new();
+    let (mut config, a, b) = the_users_models_on_a_with_rows_on_b();
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    let record = std::fs::read(base_env_path()).expect("read the record");
+    std::fs::write(base_env_path(), "{ torn").expect("tear the record");
+    let read_error = crate::profile::read_json_file::<serde_json::Value>(&base_env_path())
+        .expect_err("control: the torn record does not parse");
+    let settings_path = crate::claude::claude_settings_path().expect("settings path");
+    let settings = std::fs::read(&settings_path).expect("read the live file");
+    let lines = crate::logline::LogLines::new();
+    let capture = lines.capture_here();
+    switch_off_now(&mut config);
+    drop(capture);
+    assert_eq!(
+        lines.snapshot(),
+        [format!(
+            "clauth: switched off, but could not put back the settings.json values b \
+             covered: {}: {read_error:#}; the next switch that lands puts them back",
+            base_env_refusal()
+        )],
+        "one line, naming the account and the record's refusal"
+    );
+    assert_eq!(
+        std::fs::read(&settings_path).expect("read the live file"),
+        settings,
+        "the live file is as it was"
+    );
+    assert_eq!(
+        std::fs::read_to_string(base_env_path()).expect("read the record"),
+        "{ torn",
+        "the record is as it was"
+    );
+    std::fs::write(base_env_path(), record).expect("repair the record");
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert_eq!(live_models(), models_tagged("mine"));
+}
+
+/// A session copy built while the record saves the user's values is built
+/// as before: clauth's live values leave the copy and no saved value lands
+/// in it, and the live file and the record stay as they were.
+#[test]
+fn a_session_copy_holds_none_of_the_saved_model_values() {
+    let _home = HomeSandbox::new();
+    let (mut config, a, b) = the_users_models_on_a_with_rows_on_b();
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    let settings_path = crate::claude::claude_settings_path().expect("settings path");
+    let settings = std::fs::read(&settings_path).expect("read the live file");
+    let record = std::fs::read(base_env_path()).expect("read the record");
+    let profile = crate::profile::read_profile(&a).expect("read a");
+    let (copy, _) = crate::claude::build_runtime_settings_json(Some(&settings_path), &profile, &[])
+        .expect("build a's copy");
+    let copy: serde_json::Value = serde_json::from_str(&copy).expect("parse the copy");
+    for (key, in_env) in SWITCHED_MODEL_KEYS {
+        let held = if in_env {
+            copy["env"].get(key)
+        } else {
+            copy.get(key)
+        };
+        assert_eq!(held, None, "{key}");
+    }
+    assert_eq!(std::fs::read(&settings_path).expect("read"), settings);
+    assert_eq!(std::fs::read(base_env_path()).expect("read"), record);
+}
+
+// ── the upgrade judges against the account the marker named before a flow ──
+
+/// Take `models` out of the record, as a clauth that recorded covers but not
+/// model keys left it.
+fn forget_recorded_models() {
+    let mut record = base_env_record();
+    record
+        .as_object_mut()
+        .expect("record object")
+        .remove("models")
+        .expect("control: models recorded");
+    std::fs::write(base_env_path(), record.to_string()).expect("write record");
+}
+
+/// What a clauth from before the upgrade leaves for the first live apply that
+/// judges the model keys: no record, or one without `models`.
+const UPGRADES: [(&str, fn()); 2] = [
+    ("no record", forget_base_env_record),
+    ("no models", forget_recorded_models),
+];
+
+/// `a` active over the live file its rows (`a-*`) wrote, `c` holding rows
+/// `c-*`, and the user's `advisorModel` pick equal to `c`'s own row; `forget`
+/// then leaves the record as a clauth from before the upgrade did.
+fn as_of_the_upgrade_with_a_pick_of_cs(
+    forget: fn(),
+) -> (
+    AppConfig,
+    crate::profile::ProfileName,
+    crate::profile::ProfileName,
+) {
+    let (a, b) = seed_two_captured();
+    let c = seed_third_captured();
+    give_every_model_row(&a, "a");
+    give_every_model_row(&c, "c");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    set_live_model("advisorModel", "c-advisorModel");
+    forget();
+    (config, a, b)
+}
+
+/// `a`'s rows, with the user's pick under `advisorModel`.
+fn a_rows_and_the_pick() -> Vec<Option<String>> {
+    let mut live = models_tagged("a");
+    live[1] = Some("c-advisorModel".to_string());
+    live
+}
+
+/// The user's pick alone.
+fn only_the_pick() -> Vec<Option<String>> {
+    let mut live = vec![None; 7];
+    live[1] = Some("c-advisorModel".to_string());
+    live
+}
+
+/// A switch-off as the first live apply after the upgrade keeps the departed
+/// account's model values, and the next switch onto an account without rows
+/// removes them as clauth's. The user's pick stays though it equals another
+/// account's own row: only the departed account wrote there.
+#[test]
+fn a_switch_off_first_after_the_upgrade_leaves_the_departed_rows_to_the_next_switch() {
+    let got = UPGRADES.map(|(label, forget)| {
+        let _home = HomeSandbox::new();
+        let (mut config, _a, b) = as_of_the_upgrade_with_a_pick_of_cs(forget);
+        assert!(
+            switch_off_locked(&mut config)
+                .expect("switch off")
+                .is_some(),
+            "{label}"
+        );
+        assert_eq!(
+            live_models(),
+            a_rows_and_the_pick(),
+            "{label}: control: a switch-off keeps the rows"
+        );
+        assert!(
+            switch_profile_locked(&mut config, &b).expect("switch to b"),
+            "{label}"
+        );
+        (label, live_models())
+    });
+    assert_eq!(got, UPGRADES.map(|(label, _)| (label, only_the_pick())));
+}
+
+/// A first account's create after that switch-off judges the departed
+/// account's rows as clauth's, as the switch would.
+#[test]
+fn a_first_account_create_after_a_switch_off_first_after_the_upgrade_removes_the_departed_rows() {
+    let got = UPGRADES.map(|(label, forget)| {
+        let _home = HomeSandbox::new();
+        let (mut config, ..) = as_of_the_upgrade_with_a_pick_of_cs(forget);
+        assert!(
+            switch_off_locked(&mut config)
+                .expect("switch off")
+                .is_some(),
+            "{label}"
+        );
+        capture_into_profile(
+            &mut config,
+            "d".to_string(),
+            ModelSettings::default(),
+            None,
+            login_snapshot("d", None),
+        )
+        .expect("create d");
+        assert_eq!(
+            crate::profile::load_app_state()
+                .expect("state")
+                .active_profile
+                .as_deref(),
+            Some("d"),
+            "{label}: control: the create activated d"
+        );
+        (label, live_models())
+    });
+    assert_eq!(got, UPGRADES.map(|(label, _)| (label, only_the_pick())));
+}
+
+/// A first account's create after an older clauth's switch-off: no account
+/// was active before the create, so every account's own value is clauth's.
+#[test]
+fn a_first_account_create_after_an_older_clauths_switch_off_removes_the_departed_rows() {
+    let got = UPGRADES.map(|(label, forget)| {
+        let _home = HomeSandbox::new();
+        let (mut config, ..) = as_of_the_upgrade_with_a_pick_of_cs(forget);
+        old_clauth_switches_off(&mut config);
+        capture_into_profile(
+            &mut config,
+            "d".to_string(),
+            ModelSettings::default(),
+            None,
+            login_snapshot("d", None),
+        )
+        .expect("create d");
+        (label, live_models())
+    });
+    assert_eq!(got, UPGRADES.map(|(label, _)| (label, vec![None; 7])));
+}
+
+/// Logging the active account out moves the marker with no live apply; the
+/// next switch still judges the live file against the logged-out account.
+#[test]
+fn logging_out_the_active_account_first_after_the_upgrade_leaves_its_rows_to_the_next_switch() {
+    let got = UPGRADES.map(|(label, forget)| {
+        let _home = HomeSandbox::new();
+        let (mut config, a, b) = as_of_the_upgrade_with_a_pick_of_cs(forget);
+        clear_profile_credentials(&mut config, &a).expect("log a out");
+        assert_eq!(
+            live_models(),
+            a_rows_and_the_pick(),
+            "{label}: control: the log out leaves the live file"
+        );
+        assert!(
+            switch_profile_locked(&mut config, &b).expect("switch to b"),
+            "{label}"
+        );
+        (label, live_models())
+    });
+    assert_eq!(got, UPGRADES.map(|(label, _)| (label, only_the_pick())));
+}
+
+/// A `clauth login` that activates an account after that switch-off removes
+/// the departed account's rows and keeps the user's pick.
+#[test]
+fn a_login_that_activates_after_a_switch_off_first_after_the_upgrade_removes_the_departed_rows() {
+    let got = UPGRADES.map(|(label, forget)| {
+        let _home = HomeSandbox::new();
+        let (mut config, _a, b) = as_of_the_upgrade_with_a_pick_of_cs(forget);
+        assert!(
+            switch_off_locked(&mut config)
+                .expect("switch off")
+                .is_some(),
+            "{label}"
+        );
+        overwrite_captured_profile(
+            &mut config,
+            &b,
+            &crate::testutil::profile_id("b"),
+            login_snapshot("b-new", None),
+        )
+        .expect("log b in");
+        assert_eq!(
+            crate::profile::load_app_state()
+                .expect("state")
+                .active_profile,
+            Some(b.clone()),
+            "{label}: control: the login activated b"
+        );
+        (label, live_models())
+    });
+    assert_eq!(got, UPGRADES.map(|(label, _)| (label, only_the_pick())));
+}
+
+/// Renaming the active account keeps it the account the live file was
+/// written for: a switch-off and a switch after it judge its rows under the
+/// new name.
+#[test]
+fn renaming_the_active_account_first_after_the_upgrade_keeps_its_rows_clauths() {
+    let got = UPGRADES.map(|(label, forget)| {
+        let _home = HomeSandbox::new();
+        let (mut config, a, b) = as_of_the_upgrade_with_a_pick_of_cs(forget);
+        let renamed = crate::profile::ProfileName::from("a2");
+        rename_profile(&mut config, &a, &renamed, &rotation_guard("a")).expect("rename a");
+        assert!(
+            switch_off_locked(&mut config)
+                .expect("switch off")
+                .is_some(),
+            "{label}"
+        );
+        assert!(
+            switch_profile_locked(&mut config, &b).expect("switch to b"),
+            "{label}"
+        );
+        (label, live_models())
+    });
+    assert_eq!(got, UPGRADES.map(|(label, _)| (label, only_the_pick())));
+}
+
+/// `a` holding every row (`a-*`) over the live file they wrote, with `b`
+/// rowless; `forget` then leaves the record as before the upgrade.
+fn a_on_its_rows_as_of_the_upgrade(
+    forget: fn(),
+) -> (
+    AppConfig,
+    crate::profile::ProfileName,
+    crate::profile::ProfileName,
+) {
+    let (a, b) = seed_two_captured();
+    give_every_model_row(&a, "a");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    forget();
+    (config, a, b)
+}
+
+type RowEdit = fn(&mut AppConfig, &ProfileName) -> Result<()>;
+
+/// The active account's `[models]` writers that apply live, each clearing
+/// `default`; the ones that reach another row also set `advisor` to `a-new`.
+const ROW_EDITS: [(&str, bool, RowEdit); 5] = [
+    ("edit_profile_model", true, |c, n| {
+        edit_profile_model(c, n, |m| {
+            m.default = None;
+            m.advisor = Some("a-new".into());
+        })
+    }),
+    ("edit_profile_preset", true, |c, n| {
+        edit_profile_preset(c, n, |_, m, _| {
+            m.default = None;
+            m.advisor = Some("a-new".into());
+            Ok(())
+        })
+    }),
+    ("apply_rebind_account", true, |c, n| {
+        apply_rebind_account(
+            c,
+            n,
+            &[
+                crate::presets::RowMove {
+                    row: "default",
+                    old: Some("a-model".into()),
+                    new: None,
+                },
+                crate::presets::RowMove {
+                    row: "advisor",
+                    old: Some("a-advisorModel".into()),
+                    new: Some("a-new".into()),
+                },
+            ],
+        )
+        .map(|applied| assert_eq!(applied, 2, "fixture: both rows moved"))
+    }),
+    ("set_profile_default_model", false, |c, n| {
+        set_profile_default_model(c, n, &crate::testutil::profile_id(n.as_str()), "")
+    }),
+    ("update_proxy_login", false, |c, n| {
+        let proxy = crate::profile::ProxyAccount {
+            service: crate::proxy::Service::parse("stub").expect("service"),
+            account: "acct".to_string(),
+        };
+        update_proxy_login(c, n, &proxy, Some("sk-proxy".to_string()), Some(""))
+            .map(|saved| assert_eq!(saved, ProxyRelogin::Saved, "fixture: saved"))
+    }),
+];
+
+/// An edit that clears a row of the active account, as the first live apply
+/// after the upgrade, removes the value that row wrote; a row it sets in the
+/// same edit is clauth's and leaves on the next switch onto `b`.
+#[test]
+fn a_row_cleared_as_the_first_apply_after_the_upgrade_leaves() {
+    let mut got = Vec::new();
+    let mut expected = Vec::new();
+    for (label, sets_advisor, edit) in ROW_EDITS {
+        for (upgrade, forget) in UPGRADES {
+            let _home = HomeSandbox::new();
+            let (mut config, a, b) = a_on_its_rows_as_of_the_upgrade(forget);
+            edit(&mut config, &a).unwrap_or_else(|e| panic!("{label}: {e:#}"));
+            let edited = live_models();
+            assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+            got.push((label, upgrade, edited, live_models()));
+            let mut after_edit = models_tagged("a");
+            after_edit[0] = None;
+            if sets_advisor {
+                after_edit[1] = Some("a-new".to_string());
+            }
+            expected.push((label, upgrade, after_edit, vec![None; 7]));
+        }
+    }
+    assert_eq!(got, expected);
+}
+
+/// An `[env]` edit that drops a model key the account's `[env]` carried, as
+/// the first live apply after the upgrade, removes its value; a model key the
+/// same edit adds is clauth's and leaves on the next switch onto `b`.
+#[test]
+fn an_env_carried_model_key_dropped_as_the_first_apply_after_the_upgrade_leaves() {
+    let got = UPGRADES.map(|(upgrade, forget)| {
+        let _home = HomeSandbox::new();
+        let (a, b) = seed_two_captured();
+        crate::profile::update_profile_config(&a, |p| {
+            p.env.insert(
+                "CLAUDE_CODE_SUBAGENT_MODEL".to_string(),
+                "a-env".to_string(),
+            );
+            Ok(())
+        })
+        .expect("edit env")
+        .expect("on roster");
+        let mut config = crate::profile::load_config().expect("read");
+        land_on_rows(&mut config, &a, &b);
+        assert_eq!(
+            live_models()[6].as_deref(),
+            Some("a-env"),
+            "{upgrade}: control"
+        );
+        forget();
+        edit_profile_env(&mut config, &a, |env| {
+            env.remove("CLAUDE_CODE_SUBAGENT_MODEL");
+            env.insert(
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(),
+                "a-env-new".to_string(),
+            );
+        })
+        .expect("edit active a");
+        let edited = live_models();
+        assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+        (upgrade, edited, live_models())
+    });
+    let mut after_edit = vec![None; 7];
+    after_edit[4] = Some("a-env-new".to_string());
+    assert_eq!(
+        got,
+        UPGRADES.map(|(upgrade, _)| (upgrade, after_edit.clone(), vec![None; 7]))
+    );
+}
+
+/// A switch-off leaves every model key the departing account's `[env]` wrote
+/// over no value of the user's as it is, the value the user changed one to
+/// included; the next switch removes the account's own value and keeps the
+/// user's.
+#[test]
+fn a_switch_off_keeps_an_env_carried_model_key_until_the_next_apply_judges_it() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    crate::profile::update_profile_config(&a, |p| {
+        for key in ["CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL"] {
+            p.env.insert(key.to_string(), "a-env".to_string());
+        }
+        Ok(())
+    })
+    .expect("edit env")
+    .expect("on roster");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    set_live_model("CLAUDE_CODE_SUBAGENT_MODEL", "mine");
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some()
+    );
+    let live = live_models();
+    assert_eq!(live[6].as_deref(), Some("mine"), "the user's change stays");
+    assert_eq!(live[2].as_deref(), Some("a-env"), "a's own value stays");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    let live = live_models();
+    assert_eq!(live[2], None, "the next switch removes a's own value");
+    assert_eq!(live[6].as_deref(), Some("mine"));
+}
+
+/// A log-out freezes the record at the account it left active; renaming that
+/// account while none is active leaves the record on it, so the next switch
+/// still judges the live file's values as the renamed account's.
+#[test]
+fn a_frozen_account_renamed_before_the_next_apply_keeps_its_rows_clauths() {
+    let got = UPGRADES.map(|(label, forget)| {
+        let _home = HomeSandbox::new();
+        let (a, b) = seed_two_captured();
+        give_every_model_row(&a, "a");
+        let mut config = crate::profile::load_config().expect("read");
+        land_on_rows(&mut config, &a, &b);
+        forget();
+        clear_profile_credentials(&mut config, &a).expect("log a out");
+        let renamed = crate::profile::ProfileName::from("a2");
+        rename_profile(&mut config, &a, &renamed, &rotation_guard("a")).expect("rename a");
+        assert!(
+            switch_profile_locked(&mut config, &b).expect("switch to b"),
+            "{label}"
+        );
+        (label, live_models())
+    });
+    assert_eq!(got, UPGRADES.map(|(label, _)| (label, vec![None; 7])));
+}
+
+/// The first apply after the upgrade fails its live write and the retry
+/// judges again: the record it pre-wrote names the marker the apply saw, so a
+/// value only another account writes stays the user's.
+#[test]
+fn a_failed_first_apply_retry_names_the_marker_it_saw() {
+    let home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    let c = seed_third_captured();
+    give_every_model_row(&a, "a");
+    give_every_model_row(&c, "c");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    set_live_model("advisorModel", "c-advisorModel");
+    forget_base_env_record();
+    {
+        let _fault = crate::claude::FailLiveSettingsWrite::new(&home);
+        switch_profile_locked(&mut config, &b).expect_err("the live write fails");
+    }
+    config = crate::profile::load_config().expect("re-read");
+    assert!(switch_profile_locked(&mut config, &b).expect("retry"));
+    let mut expected = vec![None; 7];
+    expected[1] = Some("c-advisorModel".to_string());
+    assert_eq!(
+        live_models(),
+        expected,
+        "the pick only c writes stays the user's"
+    );
+}
+
+// ── a marker move no save saw: the model values are judged as unseen ────────
+
+/// `a` active over the live file its rows wrote, `b` holding rows `b-*`, `c`
+/// and `d` rowless; `forget` leaves the record as a clauth from before the
+/// upgrade did, and logging `a` out then leaves the record judging the live
+/// file against `a`.
+fn frozen_at_a_after_the_upgrade(
+    forget: fn(),
+) -> (
+    AppConfig,
+    crate::profile::ProfileName,
+    crate::profile::ProfileName,
+) {
+    let (a, b) = seed_two_captured();
+    let c = seed_third_captured();
+    let mut config = crate::profile::load_config().expect("read");
+    capture_into_profile(
+        &mut config,
+        "d".to_string(),
+        ModelSettings::default(),
+        None,
+        login_snapshot("d", None),
+    )
+    .expect("seed capture");
+    give_every_model_row(&a, "a");
+    give_every_model_row(&b, "b");
+    config = crate::profile::load_config().expect("re-read");
+    land_on_rows(&mut config, &a, &b);
+    forget();
+    clear_profile_credentials(&mut config, &a).expect("log a out");
+    assert_eq!(
+        live_models(),
+        models_tagged("a"),
+        "control: the log out kept a's rows"
+    );
+    (config, b, c)
+}
+
+/// An older clauth moves the marker onto `b` and writes `b`'s rows while the
+/// record judges the live file against `a`: this build's next switch reads
+/// the move off the record's `marker` and judges the live values as unseen,
+/// so none of `b`'s rows stay.
+#[test]
+fn an_older_clauths_switch_while_the_record_judges_another_account_leaves_its_rows_clauths() {
+    let got = UPGRADES.map(|(label, forget)| {
+        let _home = HomeSandbox::new();
+        let (mut config, b, c) = frozen_at_a_after_the_upgrade(forget);
+        old_clauth_switches(&mut config, &b, None);
+        set_every_live_model("b");
+        assert_eq!(
+            live_models(),
+            models_tagged("b"),
+            "{label}: control: b's rows are live"
+        );
+        assert!(
+            switch_profile_locked(&mut config, &c).expect("switch to c"),
+            "{label}"
+        );
+        (label, live_models())
+    });
+    assert_eq!(got, UPGRADES.map(|(label, _)| (label, vec![None; 7])));
+}
+
+/// The same older switch, then a log-out by this clauth that moves the marker
+/// back onto the one the record names: the move the record never saw still
+/// decides the next switch.
+#[test]
+fn a_marker_moved_back_onto_the_records_after_an_older_clauths_switch_still_reads_as_unseen() {
+    let got = UPGRADES.map(|(label, forget)| {
+        let _home = HomeSandbox::new();
+        let (mut config, b, c) = frozen_at_a_after_the_upgrade(forget);
+        old_clauth_switches(&mut config, &b, None);
+        set_every_live_model("b");
+        clear_profile_credentials(&mut config, &b).expect("log b out");
+        assert_eq!(
+            crate::profile::load_app_state()
+                .expect("state")
+                .active_profile
+                .as_ref(),
+            None,
+            "{label}: control: the marker is back on none"
+        );
+        assert!(
+            switch_profile_locked(&mut config, &c).expect("switch to c"),
+            "{label}"
+        );
+        (label, live_models())
+    });
+    assert_eq!(got, UPGRADES.map(|(label, _)| (label, vec![None; 7])));
+}
+
+/// After a marker move no save saw, a live model value equal to no account's
+/// own row stays the user's, and one equal to any account's own row counts
+/// as clauth's: here an account neither the record nor the older switch
+/// named.
+#[test]
+fn after_a_move_no_save_saw_any_accounts_row_leaves_and_the_users_own_value_stays() {
+    let got = UPGRADES.map(|(label, forget)| {
+        let _home = HomeSandbox::new();
+        let (mut config, b, c) = frozen_at_a_after_the_upgrade(forget);
+        give_every_model_row(&crate::profile::ProfileName::from("d"), "d");
+        old_clauth_switches(&mut config, &b, None);
+        set_every_live_model("b");
+        set_live_model("model", "mine");
+        set_live_model("advisorModel", "d-advisorModel");
+        assert!(
+            switch_profile_locked(&mut config, &c).expect("switch to c"),
+            "{label}"
+        );
+        (label, live_models())
+    });
+    let mut expected = vec![None; 7];
+    expected[0] = Some("mine".to_string());
+    assert_eq!(got, UPGRADES.map(|(label, _)| (label, expected.clone())));
+}
+
+/// A torn record refuses a switch onto an account whose rows set every model
+/// key the live file holds: no key would be judged and the rows would land
+/// with no entry, reading as the user's once the record is back. Nothing is
+/// written: the live file, the record and the marker stay as they were.
+#[test]
+fn a_torn_record_refuses_a_switch_that_would_land_a_model_row() {
+    for torn in ["{ torn", r#"{"v":3,"keys":{}}"#] {
+        let _home = HomeSandbox::new();
+        let (mut config, b, _c) = frozen_at_a_after_the_upgrade(forget_base_env_record);
+        let settings = crate::claude::claude_settings_path().expect("settings path");
+        let live_before = std::fs::read(&settings).expect("read the live file");
+        let marker_before = crate::profile::load_app_state()
+            .expect("state")
+            .active_profile;
+        std::fs::write(base_env_path(), torn).expect("tear the record");
+        let err = switch_profile_locked(&mut config, &b).expect_err("the covering switch refuses");
+        assert_eq!(err.to_string(), base_env_refusal(), "{torn}");
+        assert_eq!(
+            std::fs::read(&settings).expect("read the live file"),
+            live_before,
+            "{torn}: the live file stays"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base_env_path()).expect("read the record"),
+            torn,
+            "{torn}: the record stays"
+        );
+        assert_eq!(
+            crate::profile::load_app_state()
+                .expect("state")
+                .active_profile,
+            marker_before,
+            "{torn}: the marker stays"
+        );
+    }
+}
+
+/// A torn record refuses an edit of the active account's own rows that writes
+/// a model key: the rows would land with no entry, reading as the user's once
+/// the record is back. Both files stay byte-equal; the same edit over a
+/// readable record lands.
+#[test]
+fn a_torn_record_refuses_an_edit_that_writes_a_model_row() {
+    let got = [false, true].map(|tear| {
+        let _home = HomeSandbox::new();
+        let (a, b) = seed_two_captured();
+        give_every_model_row(&a, "a");
+        let mut config = crate::profile::load_config().expect("read");
+        land_on_rows(&mut config, &a, &b);
+        let settings = crate::claude::claude_settings_path().expect("settings path");
+        if tear {
+            std::fs::write(base_env_path(), "{ torn").expect("tear the record");
+        }
+        let live_before = std::fs::read(&settings).expect("read the live file");
+        let record_before = std::fs::read(base_env_path()).expect("read the record");
+        let result = edit_profile_model(&mut config, &a, |m| {
+            m.default = Some("edited-model".to_string());
+        });
+        if tear {
+            let err = result.expect_err("the torn record refuses the row");
+            assert_eq!(err.to_string(), base_env_refusal());
+            assert_eq!(
+                std::fs::read(&settings).expect("read the live file"),
+                live_before,
+                "the refused edit leaves the live file byte-equal"
+            );
+            assert_eq!(
+                std::fs::read(base_env_path()).expect("read the record"),
+                record_before,
+                "and the record"
+            );
+        } else {
+            result.expect("control: the same edit lands over a readable record");
+            assert_eq!(
+                live_models()[0].as_deref(),
+                Some("edited-model"),
+                "control: the row lands"
+            );
+        }
+        tear
+    });
+    assert_eq!(got, [false, true]);
+}
+
+/// A torn record (one that does not parse, or names a version this build does
+/// not read) refuses a switch onto an account that leaves unset a model key
+/// the live file holds, since only the record says whether that value is
+/// clauth's: nothing is written, the live file, the record and the marker
+/// stay as they were.
+#[test]
+fn a_torn_record_refuses_a_switch_that_must_judge_a_model_key() {
+    for torn in ["{ torn", r#"{"v":3,"keys":{}}"#] {
+        let _home = HomeSandbox::new();
+        let (a, b) = seed_two_captured();
+        give_every_model_row(&a, "a");
+        let mut config = crate::profile::load_config().expect("read");
+        land_on_rows(&mut config, &a, &b);
+        std::fs::write(base_env_path(), torn).expect("tear the record");
+        let settings = crate::claude::claude_settings_path().expect("settings path");
+        let live_before = std::fs::read(&settings).expect("read the live file");
+        let err = switch_profile_locked(&mut config, &b).expect_err("the switch refuses");
+        assert_eq!(err.to_string(), base_env_refusal(), "{torn}");
+        assert_eq!(
+            std::fs::read(&settings).expect("read the live file"),
+            live_before,
+            "{torn}: the live file stays"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base_env_path()).expect("read the record"),
+            torn,
+            "{torn}: the record stays"
+        );
+        assert_eq!(
+            crate::profile::load_app_state()
+                .expect("state")
+                .active_profile
+                .as_ref(),
+            Some(&a),
+            "{torn}: a stays active"
+        );
+    }
+}
+
+/// A switch refused over a torn record is decided before the credentials
+/// install: the live link still names the outgoing account, and the marker,
+/// the live file and the record stay as they were.
+#[test]
+fn a_refused_switch_leaves_the_live_credentials_link_as_it_was() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_every_model_row(&a, "a");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    let link_before = std::fs::read_link(live_credentials_path()).expect("control: a is linked");
+    let settings = crate::claude::claude_settings_path().expect("settings path");
+    let live_before = std::fs::read(&settings).expect("read the live file");
+    std::fs::write(base_env_path(), "{ torn").expect("tear the record");
+    let err = switch_profile_locked(&mut config, &b).expect_err("the switch refuses");
+    assert_eq!(err.to_string(), base_env_refusal());
+    assert_eq!(
+        std::fs::read_link(live_credentials_path()).expect("read the live link"),
+        link_before,
+        "the live login stays on the outgoing account"
+    );
+    assert_eq!(
+        std::fs::read(&settings).expect("read the live file"),
+        live_before,
+        "the live file stays"
+    );
+    assert_eq!(
+        std::fs::read_to_string(base_env_path()).expect("read the record"),
+        "{ torn",
+        "the record stays"
+    );
+    assert_eq!(
+        crate::profile::load_app_state()
+            .expect("state")
+            .active_profile
+            .as_ref(),
+        Some(&a),
+        "the marker stays"
+    );
+}
+
+/// The discard flavor's refusal is decided before the relink too.
+#[test]
+fn a_refused_discard_switch_leaves_the_live_credentials_link_as_it_was() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_every_model_row(&a, "a");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    let link_before = std::fs::read_link(live_credentials_path()).expect("control: a is linked");
+    std::fs::write(base_env_path(), "{ torn").expect("tear the record");
+    let (_, result) = through_handle(config, |h| switch_profile_discard(h, &b, Some(&a)));
+    let err = result.expect_err("the discard switch refuses");
+    assert_eq!(err.to_string(), base_env_refusal());
+    assert_eq!(
+        std::fs::read_link(live_credentials_path()).expect("read the live link"),
+        link_before,
+        "the live login stays on the outgoing account"
+    );
+}
+
+/// The reconciled flavor's refusal is decided before the capture and the
+/// relink too.
+#[test]
+fn a_refused_reconciled_switch_leaves_the_live_credentials_link_as_it_was() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_every_model_row(&a, "a");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    let link_before = std::fs::read_link(live_credentials_path()).expect("control: a is linked");
+    std::fs::write(base_env_path(), "{ torn").expect("tear the record");
+    let (_, result) = through_handle(config, |h| switch_profile_reconciled(h, &b, Some(&a)));
+    let err = result.expect_err("the reconciled switch refuses");
+    assert_eq!(err.to_string(), base_env_refusal());
+    assert_eq!(
+        std::fs::read_link(live_credentials_path()).expect("read the live link"),
+        link_before,
+        "the live login stays on the outgoing account"
+    );
+}
+
+/// A switch whose pre-check build cannot read `settings.json` (a directory
+/// there, or bytes that do not parse) fails whole, before the adopt: the live
+/// login, the outgoing account's store, the active marker, `settings.json` and
+/// the record stay as they were.
+#[test]
+fn a_switch_over_an_unreadable_settings_json_fails_whole() {
+    for unparsable in [false, true] {
+        let _home = HomeSandbox::new();
+        let mut fresh = AppConfig {
+            state: AppState::default(),
+            profiles: vec![],
+        };
+        create_blank_profile(
+            &mut fresh,
+            "a".to_string(),
+            None,
+            None,
+            crate::profile::ModelSettings::default(),
+            None,
+        )
+        .expect("create a");
+        capture_into_profile(
+            &mut fresh,
+            "b".to_string(),
+            crate::profile::ModelSettings::default(),
+            None,
+            login_snapshot("b", None),
+        )
+        .expect("capture b");
+        crate::profile::update_app_state(|state, held| {
+            state.set_active(Some(crate::profile::ProfileName::from("a")), held)
+        })
+        .expect("name a active");
+        let mut config = crate::profile::load_config().expect("read the config");
+        // a stores no login, so the live slot is a first login for it: a
+        // premature adopt would capture the login into a's store and relink
+        // the live slot onto it.
+        relogin_live("at-live");
+        let a = crate::profile::ProfileName::from("a");
+        let b = crate::profile::ProfileName::from("b");
+        let live = live_credentials_path();
+        let live_before = std::fs::read(&live).expect("read the live login");
+        let store = crate::profile::profile_dir(&a)
+            .expect("profile dir")
+            .join("credentials.json");
+        assert!(!store.exists(), "control: a stores no login yet");
+        let record_before = std::fs::read(base_env_path()).expect("read the record");
+        let settings = crate::claude::claude_settings_path().expect("settings path");
+        assert!(!settings.exists(), "control: no live settings file yet");
+        if unparsable {
+            std::fs::write(&settings, "{ torn").expect("settings.json");
+        } else {
+            std::fs::create_dir_all(&settings).expect("settings.json as dir");
+        }
+
+        let err = switch_profile_locked(&mut config, &b).expect_err("the switch refuses");
+
+        assert!(
+            err.to_string().contains("settings.json"),
+            "{unparsable}: the refusal names the unreadable live file: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&live).expect("read the live login"),
+            live_before,
+            "{unparsable}: the live login stays byte-equal"
+        );
+        assert!(
+            !std::fs::symlink_metadata(&live)
+                .expect("stat the live login")
+                .file_type()
+                .is_symlink(),
+            "{unparsable}: and was never relinked onto the account's own store"
+        );
+        assert!(
+            !store.exists(),
+            "{unparsable}: the refused switch captured the live login into no store"
+        );
+        assert_eq!(
+            crate::profile::load_app_state()
+                .expect("state")
+                .active_profile
+                .as_ref(),
+            Some(&a),
+            "{unparsable}: the marker stays"
+        );
+        if unparsable {
+            assert_eq!(
+                std::fs::read_to_string(&settings).expect("read settings.json"),
+                "{ torn",
+                "{unparsable}: settings.json stays byte-equal"
+            );
+        } else {
+            assert!(
+                std::fs::symlink_metadata(&settings)
+                    .expect("stat settings.json")
+                    .file_type()
+                    .is_dir(),
+                "{unparsable}: settings.json stays the unreadable path it was"
+            );
+        }
+        assert_eq!(
+            std::fs::read(base_env_path()).expect("read the record"),
+            record_before,
+            "{unparsable}: the record stays byte-equal"
+        );
+    }
+}
+
+/// A re-login that would make an account active is refused over a torn record
+/// before the live link is created: the link stays absent and the marker stays
+/// none.
+#[test]
+fn a_refused_login_that_would_activate_leaves_no_live_link() {
+    let _home = HomeSandbox::new();
+    let (a, _b) = seed_two_captured();
+    give_every_model_row(&a, "a");
+    let mut config = crate::profile::load_config().expect("read");
+    let mut state = crate::profile::load_app_state().expect("state");
+    state.active_profile = None;
+    crate::profile::save_app_state(&state).expect("clear the marker");
+    crate::claude::clear_claude_credentials().expect("clear the live link");
+    std::fs::write(base_env_path(), "{ torn").expect("tear the record");
+    let err = overwrite_captured_profile(
+        &mut config,
+        &a,
+        &crate::testutil::profile_id("a"),
+        login_snapshot("a2", None),
+    )
+    .expect_err("the login refuses");
+    assert!(format!("{err:#}").contains(&base_env_refusal()), "{err:#}");
+    assert!(
+        std::fs::symlink_metadata(live_credentials_path()).is_err(),
+        "the refused login created no live link"
+    );
+    assert_eq!(
+        crate::profile::load_app_state()
+            .expect("state")
+            .active_profile,
+        None,
+        "the marker stays none"
+    );
+    // The active-none arm's refusal lands after the store write: the account
+    // already holds the login, while the live link above stays absent.
+    assert_eq!(
+        crate::profile::read_profile(&a)
+            .expect("read the account")
+            .credentials
+            .and_then(|c| c.refresh_token().map(str::to_string)),
+        Some("a2".to_string()),
+        "the refused login already rewrote the account's store"
+    );
+}
+
+/// A delete of the active account is refused over a torn record before the
+/// live link is cleared: the link, the live file, the record and the profile
+/// stay as they were.
+#[test]
+fn a_refused_delete_of_the_active_account_leaves_the_live_link() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_every_model_row(&a, "a");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    let link_before = std::fs::read_link(live_credentials_path()).expect("control: a is linked");
+    let settings = crate::claude::claude_settings_path().expect("settings path");
+    let live_before = std::fs::read(&settings).expect("read the live file");
+    std::fs::write(base_env_path(), "{ torn").expect("tear the record");
+    let rotation = crate::actions::rotation_guard_for_mutation(&a).expect("rotation guard");
+    let err = delete_profile(&mut config, &a, false, &rotation).expect_err("the delete refuses");
+    drop(rotation);
+    assert!(format!("{err:#}").contains(&base_env_refusal()), "{err:#}");
+    assert_eq!(
+        std::fs::read_link(live_credentials_path()).expect("read the live link"),
+        link_before,
+        "the live link stays"
+    );
+    assert_eq!(
+        std::fs::read(&settings).expect("read the live file"),
+        live_before,
+        "the live file stays"
+    );
+    assert_eq!(
+        std::fs::read_to_string(base_env_path()).expect("read the record"),
+        "{ torn",
+        "the record stays"
+    );
+    assert!(
+        crate::profile::is_configured(&a).expect("roster"),
+        "the profile stays registered"
+    );
+}
+
+/// A first-account create that would write a model key is refused over a torn
+/// record before the live link and the marker: the profile stays registered
+/// with its stored login, never linked and never active, and the live file and
+/// the record stay as they were.
+#[test]
+fn a_refused_first_account_create_leaves_the_link_and_marker_unset() {
+    let _home = HomeSandbox::new();
+    let (_a, _b) = seed_two_captured();
+    let mut config = crate::profile::load_config().expect("read");
+    let mut state = crate::profile::load_app_state().expect("state");
+    state.active_profile = None;
+    crate::profile::save_app_state(&state).expect("clear the marker");
+    crate::claude::clear_claude_credentials().expect("clear the live link");
+    let settings = crate::claude::claude_settings_path().expect("settings path");
+    let live_before = std::fs::read(&settings).ok();
+    std::fs::write(base_env_path(), "{ torn").expect("tear the record");
+    let models = ModelSettings {
+        default: Some("d-model".to_string()),
+        opus: Some("d-ANTHROPIC_DEFAULT_OPUS_MODEL".to_string()),
+        sonnet: Some("d-ANTHROPIC_DEFAULT_SONNET_MODEL".to_string()),
+        haiku: Some("d-ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string()),
+        fable: Some("d-ANTHROPIC_DEFAULT_FABLE_MODEL".to_string()),
+        subagent: Some("d-CLAUDE_CODE_SUBAGENT_MODEL".to_string()),
+        advisor: Some("d-advisorModel".to_string()),
+    };
+    let err = capture_into_profile(
+        &mut config,
+        "d".to_string(),
+        models,
+        None,
+        login_snapshot("d", None),
+    )
+    .expect_err("the create refuses");
+    assert_eq!(err.to_string(), base_env_refusal());
+    assert!(
+        std::fs::read_link(live_credentials_path()).is_err(),
+        "the refused create linked no live login"
+    );
+    assert_eq!(
+        crate::profile::load_app_state()
+            .expect("state")
+            .active_profile,
+        None,
+        "the marker stays none"
+    );
+    assert_eq!(
+        std::fs::read(&settings).ok(),
+        live_before,
+        "the live file stays"
+    );
+    assert_eq!(
+        std::fs::read_to_string(base_env_path()).expect("read the record"),
+        "{ torn",
+        "the record stays"
+    );
+    let d = crate::profile::ProfileName::from("d");
+    assert!(
+        crate::profile::is_configured(&d).expect("roster"),
+        "the refused create leaves the profile registered"
+    );
+    assert!(
+        crate::profile::profile_dir(&d)
+            .expect("dir")
+            .join("credentials.json")
+            .exists(),
+        "and its captured login stored"
+    );
+}
+
+/// A divergence capture that would write a model key is refused over a torn
+/// record before its detach and marker clear: the live login and the marker
+/// stay on the account the capture would have disowned, and the live file and
+/// the record stay as they were.
+#[test]
+fn a_refused_divergence_capture_leaves_the_live_link_and_marker() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_every_model_row(&a, "a");
+    give_every_model_row(&b, "b");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    let link_before = std::fs::read_link(live_credentials_path()).expect("control: a is linked");
+    let settings = crate::claude::claude_settings_path().expect("settings path");
+    let live_before = std::fs::read(&settings).expect("read the live file");
+    std::fs::write(base_env_path(), "{ torn").expect("tear the record");
+    let err = overwrite_captured_profile_with(
+        &mut config,
+        &b,
+        &crate::testutil::profile_id("b"),
+        login_snapshot("b", None),
+        true,
+    )
+    .expect_err("the capture refuses");
+    assert_eq!(err.to_string(), base_env_refusal());
+    assert_eq!(
+        std::fs::read_link(live_credentials_path()).expect("read the live link"),
+        link_before,
+        "the live login stays on the account the capture would have disowned"
+    );
+    assert_eq!(
+        crate::profile::load_app_state()
+            .expect("state")
+            .active_profile
+            .as_ref(),
+        Some(&a),
+        "the marker stays on it too"
+    );
+    assert_eq!(
+        std::fs::read(&settings).expect("read the live file"),
+        live_before,
+        "the live file stays"
+    );
+    assert_eq!(
+        std::fs::read_to_string(base_env_path()).expect("read the record"),
+        "{ torn",
+        "the record stays"
+    );
+}
+
+/// The deactivate capture's pre-check is decided before the detach, so it
+/// refuses a torn record even when the marker clear would fail: the clear's
+/// failure is only known after the marker write, and a refusal decided after
+/// it could not leave the marker as it was. The same failed clear over an
+/// intact record (the control leg) lands with no settings apply and leaves
+/// the live slot detached while the marker still names the outgoing account —
+/// the half-state the refusal, which moves nothing, spares the operator.
+#[test]
+fn a_failed_marker_clear_still_refuses_the_torn_record_capture() {
+    let home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_every_model_row(&a, "a");
+    give_every_model_row(&b, "b");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    let settings = crate::claude::claude_settings_path().expect("settings path");
+    let live_before = std::fs::read(&settings).expect("read the live file");
+    let live_credentials = live_credentials_path();
+    // Before the save-failure guard arms: the fixture saves the roster.
+    let id_b = crate::testutil::profile_id("b");
+    {
+        // Control: the clear fails and the capture lands, with no apply.
+        let _fail = crate::profile::FailAppStateSave::new(&home);
+        let landed = overwrite_captured_profile_with(
+            &mut config,
+            &b,
+            &id_b,
+            login_snapshot("b", None),
+            true,
+        )
+        .expect("the capture lands");
+        assert!(landed.is_ok(), "no settings refusal: {landed:?}");
+        assert_eq!(
+            crate::profile::load_app_state()
+                .expect("state")
+                .active_profile
+                .as_ref(),
+            Some(&a),
+            "the failed clear wrote no marker"
+        );
+        assert_eq!(
+            std::fs::read(&settings).expect("read the live file"),
+            live_before,
+            "and no apply followed it"
+        );
+        assert!(
+            !live_credentials
+                .symlink_metadata()
+                .expect("stat the live slot")
+                .file_type()
+                .is_symlink(),
+            "the detach already ran: the slot is a detached file"
+        );
+    }
+    std::fs::write(base_env_path(), "{ torn").expect("tear the record");
+    {
+        // The failed clear and a torn record: refused, with nothing moved.
+        let _fail = crate::profile::FailAppStateSave::new(&home);
+        let err = overwrite_captured_profile_with(
+            &mut config,
+            &b,
+            &id_b,
+            login_snapshot("b", None),
+            true,
+        )
+        .expect_err("the capture refuses");
+        assert_eq!(err.to_string(), base_env_refusal());
+    }
+    assert_eq!(
+        crate::profile::load_app_state()
+            .expect("state")
+            .active_profile
+            .as_ref(),
+        Some(&a),
+        "the marker stays"
+    );
+    assert_eq!(
+        std::fs::read(&settings).expect("read the live file"),
+        live_before,
+        "the live file stays"
+    );
+    assert_eq!(
+        std::fs::read_to_string(base_env_path()).expect("read the record"),
+        "{ torn",
+        "the record stays"
+    );
+}
+
+/// A re-login of the active account that would write a model key is refused
+/// over a torn record before its force-link: an unsaved login sitting in the
+/// live slot stays exactly as it was.
+#[test]
+fn a_refused_relogin_of_the_active_account_leaves_the_live_login() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_every_model_row(&a, "a");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    relogin_live("x");
+    let live = live_credentials_path();
+    let live_before = std::fs::read(&live).expect("read the unsaved live login");
+    std::fs::write(base_env_path(), "{ torn").expect("tear the record");
+    let err = overwrite_captured_profile(
+        &mut config,
+        &a,
+        &crate::testutil::profile_id("a"),
+        login_snapshot("a2", None),
+    )
+    .expect_err("the re-login refuses");
+    assert_eq!(err.to_string(), base_env_refusal());
+    assert!(
+        !live
+            .symlink_metadata()
+            .expect("stat the live login")
+            .file_type()
+            .is_symlink(),
+        "and is never relinked onto the account's own store"
+    );
+    assert_eq!(
+        std::fs::read(&live).expect("read the live login"),
+        live_before,
+        "the unsaved live login stays as it was"
+    );
+    // A control, not a pin: the `was_active` arm never moves the marker, so
+    // this leg reds on a change that makes it move, never on the arm's order.
+    assert_eq!(
+        crate::profile::load_app_state()
+            .expect("state")
+            .active_profile
+            .as_ref(),
+        Some(&a),
+        "the marker stays"
+    );
+    assert_eq!(
+        std::fs::read_to_string(base_env_path()).expect("read the record"),
+        "{ torn",
+        "the record stays"
+    );
+    // The activating arm's refusal lands after the store write: the account
+    // already holds the re-login, while the live slot above stays as it was.
+    assert_eq!(
+        crate::profile::read_profile(&a)
+            .expect("read the account")
+            .credentials
+            .and_then(|c| c.refresh_token().map(str::to_string)),
+        Some("a2".to_string()),
+        "the refused re-login already rewrote the account's store"
+    );
+}
+
+// ── the seam keeps a move no save saw visible past a move back ─────────────
+
+/// An older clauth moves the marker from `a` to `c` and writes `c`'s rows
+/// live; a save of this clauth's own lands the marker back on `a`, the one the
+/// record names. The record keeps `c`, so the next switch reads the move and
+/// removes `c`'s rows instead of trusting the account the record names.
+#[test]
+fn a_seam_save_that_lands_back_on_the_records_marker_keeps_the_move_visible() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    let c = seed_third_captured();
+    give_every_model_row(&a, "a");
+    give_every_model_row(&c, "c");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    old_clauth_switches(&mut config, &c, None);
+    set_every_live_model("c");
+    crate::profile::update_app_state(|state, held| state.set_active(Some(a.clone()), held))
+        .expect("move the marker back onto a");
+    assert_eq!(
+        live_models(),
+        models_tagged("c"),
+        "control: the save writes no live file"
+    );
+    config = crate::profile::load_config().expect("re-read");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(live_models(), vec![None; 7], "the foreign rows leave");
+}
+
+/// A switch-off after an older clauth moved the marker from the record's own
+/// and wrote another account's rows live claims those rows as clauth's, so the
+/// next switch onto an account without rows removes them.
+#[test]
+fn a_switch_off_after_a_marker_moved_behind_the_records_back_claims_the_foreign_rows() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    let c = seed_third_captured();
+    give_every_model_row(&a, "a");
+    give_every_model_row(&c, "c");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some(),
+        "control: a was active"
+    );
+    old_clauth_switches(&mut config, &c, None);
+    set_every_live_model("c");
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off again")
+            .is_some(),
+        "the older clauth's account is active"
+    );
+    assert_eq!(
+        live_models(),
+        models_tagged("c"),
+        "control: a switch-off keeps the rows"
+    );
+    config = crate::profile::load_config().expect("re-read");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(live_models(), vec![None; 7], "the foreign rows leave");
+}
+
+// ── the marker the seam writes around a pre-write and a markerless record ──
+
+/// The first apply after the upgrade fails its live write; the record it
+/// pre-wrote names the marker the apply saw, so a later switch by an older
+/// clauth past it leaves the values that switch wrote clauth's for the retry.
+#[test]
+fn a_failed_first_apply_names_the_marker_a_later_older_switch_moves_past() {
+    let home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    let c = seed_third_captured();
+    give_every_model_row(&a, "a");
+    give_every_model_row(&c, "c");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    forget_base_env_record();
+    {
+        let _fault = crate::claude::FailLiveSettingsWrite::new(&home);
+        switch_profile_locked(&mut config, &b).expect_err("the live write fails");
+    }
+    assert_eq!(
+        base_env_record()["marker"],
+        "a",
+        "control: the pre-write names the marker it saw"
+    );
+    config = crate::profile::load_config().expect("re-read");
+    old_clauth_switches(&mut config, &c, None);
+    set_every_live_model("c");
+    assert!(switch_profile_locked(&mut config, &b).expect("retry"));
+    assert_eq!(
+        live_models(),
+        vec![None; 7],
+        "the moved marker leaves c's rows clauth's"
+    );
+}
+
+/// A record without the field, saved by a seam save that moves the marker the
+/// record names: the record gains the marker it leaves and the account.
+#[test]
+fn a_markerless_record_gains_the_marker_from_an_agreeing_save() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    let mut config = crate::profile::load_config().expect("read");
+    switch_profile_locked(&mut config, &a).expect("switch to a");
+    let mut record = base_env_record();
+    record
+        .as_object_mut()
+        .expect("record object")
+        .remove("marker")
+        .expect("control: the record names a marker");
+    std::fs::write(base_env_path(), record.to_string()).expect("drop the marker");
+    crate::profile::update_app_state(|state, held| state.set_active(Some(b.clone()), held))
+        .expect("move the marker onto b");
+    let record = base_env_record();
+    assert_eq!(
+        record["marker"], "b",
+        "the agreeing save names the marker it leaves"
+    );
+    assert_eq!(record["active"], "b", "and the account it left active");
+}
+
+/// A record without the field whose account is not the marker a save replaces
+/// stays as it is: the field arrives only from a save the record agrees with,
+/// as for a record written before it.
+#[test]
+fn a_markerless_record_that_disagrees_stays_markerless() {
+    let _home = HomeSandbox::new();
+    let (a, _b) = seed_two_captured();
+    let c = seed_third_captured();
+    let mut config = crate::profile::load_config().expect("read");
+    switch_profile_locked(&mut config, &a).expect("switch to a");
+    let mut record = base_env_record();
+    drop(
+        record
+            .as_object_mut()
+            .expect("record object")
+            .remove("marker"),
+    );
+    std::fs::write(base_env_path(), record.to_string()).expect("drop the marker");
+    old_clauth_switches(&mut config, &c, None);
+    crate::profile::update_app_state(|state, held| state.set_active(Some(a.clone()), held))
+        .expect("move the marker back onto a");
+    let record = base_env_record();
+    assert!(
+        record.get("marker").is_none(),
+        "a save it disagrees with adds no field"
+    );
+    assert_eq!(
+        record["active"], "a",
+        "the record keeps the account it names"
+    );
+}
+
+// ── the seam's evidence survives a second move and an open migration ───────
+
+/// An older clauth moves the marker onto `c` and writes `c`'s rows live; a
+/// save of this clauth's lands the marker back on `a`, so the record keeps
+/// `c`. A second older clauth then moves it onto `d` and writes `d`'s rows,
+/// and this clauth's next save lands on `a` again, neither the record's marker
+/// nor `d`: the record keeps `c`, so the next switch still reads a move and
+/// removes `d`'s rows.
+#[test]
+fn a_seam_save_landing_off_the_records_marker_keeps_the_earlier_move_visible() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    let c = seed_third_captured();
+    let mut config = crate::profile::load_config().expect("read");
+    capture_into_profile(
+        &mut config,
+        "d".to_string(),
+        ModelSettings::default(),
+        None,
+        login_snapshot("d", None),
+    )
+    .expect("seed d");
+    let d = crate::profile::ProfileName::from("d");
+    give_every_model_row(&a, "a");
+    give_every_model_row(&c, "c");
+    give_every_model_row(&d, "d");
+    config = crate::profile::load_config().expect("re-read");
+    land_on_rows(&mut config, &a, &b);
+    old_clauth_switches(&mut config, &c, None);
+    set_every_live_model("c");
+    crate::profile::update_app_state(|state, held| state.set_active(Some(a.clone()), held))
+        .expect("land the marker back on a");
+    old_clauth_switches(&mut config, &d, None);
+    set_every_live_model("d");
+    crate::profile::update_app_state(|state, held| state.set_active(Some(a.clone()), held))
+        .expect("land the marker on a again");
+    config = crate::profile::load_config().expect("re-read");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(live_models(), vec![None; 7], "the later foreign rows leave");
+}
+
+/// A frozen record (the upgrade's, naming `a`) after an older clauth's move
+/// onto `b`, `b`'s rows live: a save of this clauth's lands the marker on `c`,
+/// so the record cannot name the account the live file was written for, and
+/// the next switch judges every account, removing `b`'s rows.
+#[test]
+fn a_frozen_record_after_a_foreign_move_judges_against_every_account() {
+    let _home = HomeSandbox::new();
+    let (mut config, b, c) = frozen_at_a_after_the_upgrade(forget_base_env_record);
+    old_clauth_switches(&mut config, &b, None);
+    set_every_live_model("b");
+    crate::profile::update_app_state(|state, held| state.set_active(Some(c.clone()), held))
+        .expect("land the marker on c");
+    assert!(
+        base_env_record().get("active").is_none(),
+        "the frozen record names no account after the move"
+    );
+    config = crate::profile::load_config().expect("re-read");
+    let d = crate::profile::ProfileName::from("d");
+    assert!(switch_profile_locked(&mut config, &d).expect("switch to d"));
+    assert_eq!(live_models(), vec![None; 7], "the foreign rows leave");
+}
+
+/// A failed first apply's pre-write leaves an open migration naming `a`; an
+/// older clauth moves the marker onto `c` and writes `c`'s rows; this clauth
+/// logs `c` out, a save landing off the record's marker. The record keeps the
+/// marker it names, so the next switch still reads the move and `c`'s rows
+/// leave.
+#[test]
+fn a_save_landing_off_the_records_marker_keeps_the_foreign_move_for_the_models() {
+    let home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    let c = seed_third_captured();
+    give_every_model_row(&a, "a");
+    give_every_model_row(&c, "c");
+    let mut config = crate::profile::load_config().expect("read");
+    land_on_rows(&mut config, &a, &b);
+    forget_base_env_record();
+    {
+        let _fault = crate::claude::FailLiveSettingsWrite::new(&home);
+        switch_profile_locked(&mut config, &b).expect_err("the live write fails");
+    }
+    config = crate::profile::load_config().expect("re-read");
+    old_clauth_switches(&mut config, &c, None);
+    set_every_live_model("c");
+    clear_profile_credentials(&mut config, &c).expect("log c out");
+    assert_eq!(
+        base_env_record()["marker"],
+        "a",
+        "the record keeps the marker it names"
+    );
+    config = crate::profile::load_config().expect("re-read");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(live_models(), vec![None; 7], "c's rows read as clauth's");
+}
+
+// A duplicate of an account holding a two-row [model_picker] carries the same
+// picker.
+#[test]
+fn duplicate_profile_copies_the_model_picker() {
+    let _home = HomeSandbox::new();
+    let src = ProfileName::from("src");
+    let dir = crate::profile::profile_dir(&src).expect("profile dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        "[model_picker]\nreplace_built_in = true\n\n\
+         [[model_picker.options]]\nmodel = \"kimi-k3.1-pro-uncensored\"\nlabel = \"Kimi K3.1 Pro\"\n\n\
+         [[model_picker.options]]\nmodel = \"glm-5.3-uncensored\"\ndescription = \"fast\"\nbehaves_as = \"claude-opus-4-8\"\n",
+    )
+    .unwrap();
+    crate::testutil::register_names(&["src"]);
+    let source = load_profile(&src).expect("load the source");
+    let picker = source
+        .model_picker
+        .clone()
+        .expect("the source holds a picker");
+    assert_eq!(picker.options.len(), 2);
+    let mut config = inactive_config(source);
+
+    duplicate_profile(&mut config, &src, "dup".to_string()).expect("duplicate");
+
+    let copy = load_profile(&ProfileName::from("dup")).expect("load the copy");
+    assert_eq!(copy.model_picker, Some(picker));
+}
+
+// A duplicate whose new name already has a readable leftover config.toml (a
+// delete-then-recreate) still gets the source's picker, and the leftover's own
+// picker is replaced, not kept.
+#[test]
+fn duplicate_profile_over_a_leftover_config_writes_the_picker() {
+    let _home = HomeSandbox::new();
+    let src = ProfileName::from("src");
+    let dir = crate::profile::profile_dir(&src).expect("profile dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        "[model_picker]\nreplace_built_in = true\n\n\
+         [[model_picker.options]]\nmodel = \"glm-5.3-uncensored\"\nlabel = \"GLM-5.3\"\n",
+    )
+    .unwrap();
+    let dup = ProfileName::from("dup");
+    let dup_dir = crate::profile::profile_dir(&dup).expect("profile dir");
+    std::fs::create_dir_all(&dup_dir).unwrap();
+    std::fs::write(
+        dup_dir.join("config.toml"),
+        "[model_picker]\n\n[[model_picker.options]]\nmodel = \"stale-model\"\n",
+    )
+    .unwrap();
+    crate::testutil::register_names(&["src"]);
+    let source = load_profile(&src).expect("load the source");
+    let picker = source
+        .model_picker
+        .clone()
+        .expect("the source holds a picker");
+    let mut config = inactive_config(source);
+
+    duplicate_profile(&mut config, &src, "dup".to_string()).expect("duplicate");
+
+    let copy = load_profile(&dup).expect("load the copy");
+    assert_eq!(copy.model_picker, Some(picker));
+}
+
+// The drop direction: a duplicate of a picker-less source over a readable
+// leftover config.toml that holds a [model_picker] drops the leftover table, so
+// one account's picker never lands in another account's live settings.
+#[test]
+fn duplicate_picker_less_profile_over_a_leftover_config_drops_the_picker() {
+    let _home = HomeSandbox::new();
+    let src = ProfileName::from("src");
+    let dir = crate::profile::profile_dir(&src).expect("profile dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), "# no picker here\n").unwrap();
+    let dup = ProfileName::from("dup");
+    let dup_dir = crate::profile::profile_dir(&dup).expect("profile dir");
+    std::fs::create_dir_all(&dup_dir).unwrap();
+    std::fs::write(
+        dup_dir.join("config.toml"),
+        "[model_picker]\nreplace_built_in = true\n\n\
+         [[model_picker.options]]\nmodel = \"stale-model\"\n",
+    )
+    .unwrap();
+    crate::testutil::register_names(&["src"]);
+    let source = load_profile(&src).expect("load the source");
+    assert_eq!(source.model_picker, None, "the source holds no picker");
+    let mut config = inactive_config(source);
+
+    duplicate_profile(&mut config, &src, "dup".to_string()).expect("duplicate");
+
+    let copy = load_profile(&dup).expect("load the copy");
+    assert_eq!(copy.model_picker, None);
+    let written = std::fs::read_to_string(dup_dir.join("config.toml")).expect("read config");
+    assert!(
+        !written.contains("[model_picker]") && !written.contains("stale-model"),
+        "the leftover table is gone, got:\n{written}"
+    );
+}
+
+/// Captured accounts named `names`, none active.
+fn seed_captured(names: &[&str]) -> Vec<ProfileName> {
+    let mut fresh = AppConfig {
+        state: AppState::default(),
+        profiles: vec![],
+    };
+    for name in names {
+        capture_into_profile(
+            &mut fresh,
+            (*name).to_string(),
+            ModelSettings::default(),
+            None,
+            login_snapshot(name, None),
+        )
+        .expect("seed capture");
+    }
+    names.iter().map(|name| ProfileName::from(*name)).collect()
+}
+
+/// `name`'s `config.toml` gains a one-row `[model_picker]` naming `model`.
+fn give_model_picker(name: &ProfileName, model: &str) {
+    let path = crate::profile::profile_dir(name)
+        .expect("profile dir")
+        .join("config.toml");
+    let mut body = std::fs::read_to_string(&path).expect("read config.toml");
+    body.push_str("\n[model_picker]\n\n[[model_picker.options]]\nmodel = \"");
+    body.push_str(model);
+    body.push_str("\"\n");
+    std::fs::write(&path, body).expect("write the picker");
+}
+
+/// The `modelPicker` a one-row `[model_picker]` naming `model` writes.
+fn one_row_picker(model: &str) -> serde_json::Value {
+    serde_json::json!({"options": [{"model": model}]})
+}
+
+fn live_model_picker() -> Option<serde_json::Value> {
+    live_settings().get("modelPicker").cloned()
+}
+
+/// Write `picker` into the live `settings.json` by hand, as the user (or a
+/// clauth that kept no record of it) would.
+fn hand_set_model_picker(picker: &serde_json::Value) {
+    let path = crate::claude::claude_settings_path().expect("settings path");
+    let mut live = if path.exists() {
+        live_settings()
+    } else {
+        serde_json::json!({})
+    };
+    live["modelPicker"] = picker.clone();
+    crate::profile::atomic_write(&path, serde_json::to_string(&live).expect("ser"))
+        .expect("hand-set the picker");
+    assert_eq!(
+        live_model_picker().as_ref(),
+        Some(picker),
+        "control: seeded"
+    );
+}
+
+/// Remove `modelPicker` from the live `settings.json` by hand.
+fn hand_remove_model_picker() {
+    let path = crate::claude::claude_settings_path().expect("settings path");
+    let mut live = live_settings();
+    live.as_object_mut()
+        .expect("settings object")
+        .remove("modelPicker");
+    crate::profile::atomic_write(&path, serde_json::to_string(&live).expect("ser"))
+        .expect("hand-remove the picker");
+    assert_eq!(live_model_picker(), None, "control: removed");
+}
+
+/// A switch onto an account without a picker removes the `modelPicker` clauth
+/// wrote and keeps one the user set by hand; an account's own picker replaces
+/// whatever the file held, and a hand-set one it replaced comes back on the
+/// next switch onto an account without a picker.
+#[test]
+fn a_switch_removes_only_the_model_picker_clauth_wrote() {
+    let _home = HomeSandbox::new();
+    let names = seed_captured(&["a", "b", "d"]);
+    let [a, b, d] = names.as_slice() else {
+        panic!("three accounts");
+    };
+    give_model_picker(a, "a-model");
+    let mut config = crate::profile::load_config().expect("read");
+    assert!(switch_profile_locked(&mut config, b).expect("switch to b"));
+    assert!(switch_profile_locked(&mut config, a).expect("switch to a"));
+    assert_eq!(live_model_picker(), Some(one_row_picker("a-model")));
+    assert!(switch_profile_locked(&mut config, b).expect("switch to b"));
+    assert_eq!(
+        live_model_picker(),
+        None,
+        "a's picker leaves with a: the file held none before it"
+    );
+
+    let mine = one_row_picker("mine");
+    hand_set_model_picker(&mine);
+    assert!(switch_profile_locked(&mut config, d).expect("switch to d"));
+    assert_eq!(
+        live_model_picker().as_ref(),
+        Some(&mine),
+        "a hand-set picker stays through a switch onto a picker-less account"
+    );
+
+    assert!(switch_profile_locked(&mut config, a).expect("switch to a"));
+    assert_eq!(live_model_picker(), Some(one_row_picker("a-model")));
+    assert!(switch_profile_locked(&mut config, b).expect("switch to b"));
+    assert_eq!(
+        live_model_picker().as_ref(),
+        Some(&mine),
+        "a's picker leaves with a and the hand-set one comes back"
+    );
+}
+
+/// A picker account's takeover over clauth's own value carries the hand-set
+/// picker the record saved, so the next picker-less switch gives it back.
+#[test]
+fn a_picker_account_takeover_keeps_the_saved_hand_set_model_picker() {
+    let _home = HomeSandbox::new();
+    let names = seed_captured(&["a", "b", "c"]);
+    let [a, b, c] = names.as_slice() else {
+        panic!("three accounts");
+    };
+    give_model_picker(a, "a-model");
+    give_model_picker(c, "c-model");
+    let mut config = crate::profile::load_config().expect("read");
+    assert!(switch_profile_locked(&mut config, b).expect("switch to b"));
+    let mine = one_row_picker("mine");
+    hand_set_model_picker(&mine);
+    assert!(switch_profile_locked(&mut config, a).expect("switch to a"));
+    assert_eq!(live_model_picker(), Some(one_row_picker("a-model")));
+    assert!(switch_profile_locked(&mut config, c).expect("switch to c"));
+    assert_eq!(live_model_picker(), Some(one_row_picker("c-model")));
+    assert!(switch_profile_locked(&mut config, b).expect("switch to b"));
+    assert_eq!(
+        live_model_picker(),
+        Some(mine),
+        "c's picker leaves with c and the hand-set one a replaced comes back"
+    );
+}
+
+/// A `modelPicker` the user deletes while clauth's is live stays deleted: a
+/// switch away puts back none of the hand-set one clauth saved, and another
+/// picker account's takeover carries none of it either.
+#[test]
+fn a_model_picker_deleted_by_hand_stays_deleted_through_a_switch_away() {
+    let _home = HomeSandbox::new();
+    let names = seed_captured(&["a", "b", "c"]);
+    let [a, b, c] = names.as_slice() else {
+        panic!("three accounts");
+    };
+    give_model_picker(a, "a-model");
+    give_model_picker(c, "c-model");
+    let mut config = crate::profile::load_config().expect("read");
+    assert!(switch_profile_locked(&mut config, b).expect("switch to b"));
+    hand_set_model_picker(&one_row_picker("mine"));
+    assert!(switch_profile_locked(&mut config, a).expect("switch to a"));
+    assert_eq!(live_model_picker(), Some(one_row_picker("a-model")));
+    hand_remove_model_picker();
+    assert!(switch_profile_locked(&mut config, c).expect("switch to c"));
+    assert_eq!(
+        live_model_picker(),
+        Some(one_row_picker("c-model")),
+        "c's own picker lands over the deletion"
+    );
+    assert!(switch_profile_locked(&mut config, b).expect("switch to b"));
+    assert_eq!(
+        live_model_picker(),
+        None,
+        "the user's deletion survives the takeover"
+    );
+}
+
+/// A picker clauth wrote that the user then edits in the live file is theirs:
+/// a switch onto a picker-less account keeps it, and a picker account that
+/// replaces it gives it back.
+#[test]
+fn a_model_picker_edited_in_the_live_file_survives_a_switch_away() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_model_picker(&a, "a-model");
+    let mut config = crate::profile::load_config().expect("read");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert_eq!(live_model_picker(), Some(one_row_picker("a-model")));
+    let edited = serde_json::json!({"options": [{"model": "a-model", "label": "Mine"}]});
+    hand_set_model_picker(&edited);
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(live_model_picker().as_ref(), Some(&edited));
+
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert_eq!(live_model_picker(), Some(one_row_picker("a-model")));
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(
+        live_model_picker(),
+        Some(edited),
+        "a's visit kept the edited picker and gives it back"
+    );
+}
+
+/// Deleting the active account keeps a hand-set picker, gives back one its
+/// picker replaced, and removes the one clauth wrote over none.
+#[test]
+fn deleting_the_active_account_removes_only_the_model_picker_clauth_wrote() {
+    let _home = HomeSandbox::new();
+    let names = seed_captured(&["a", "b", "c"]);
+    let [a, b, c] = names.as_slice() else {
+        panic!("three accounts");
+    };
+    give_model_picker(a, "a-model");
+    give_model_picker(c, "c-model");
+    let mut config = crate::profile::load_config().expect("read");
+    assert!(switch_profile_locked(&mut config, b).expect("switch to b"));
+    let mine = one_row_picker("mine");
+    hand_set_model_picker(&mine);
+    let rotation = crate::actions::rotation_guard_for_mutation(b).expect("rotation guard");
+    delete_profile(&mut config, b, false, &rotation).expect("delete b");
+    drop(rotation);
+    assert_eq!(
+        live_model_picker().as_ref(),
+        Some(&mine),
+        "the hand-set picker stays"
+    );
+
+    assert!(switch_profile_locked(&mut config, a).expect("switch to a"));
+    assert_eq!(live_model_picker(), Some(one_row_picker("a-model")));
+    let rotation = crate::actions::rotation_guard_for_mutation(a).expect("rotation guard");
+    delete_profile(&mut config, a, false, &rotation).expect("delete a");
+    drop(rotation);
+    assert_eq!(
+        live_model_picker(),
+        Some(mine),
+        "a's picker leaves with a and the hand-set one comes back"
+    );
+
+    hand_remove_model_picker();
+    assert!(switch_profile_locked(&mut config, c).expect("switch to c"));
+    assert_eq!(live_model_picker(), Some(one_row_picker("c-model")));
+    let rotation = crate::actions::rotation_guard_for_mutation(c).expect("rotation guard");
+    delete_profile(&mut config, c, false, &rotation).expect("delete c");
+    drop(rotation);
+    assert_eq!(live_model_picker(), None, "c's picker leaves with c");
+}
+
+/// Every edit that re-applies the active account keeps a hand-set picker;
+/// clauth's own leaves once the account no longer holds it.
+#[test]
+fn an_edit_to_the_active_account_removes_only_the_model_picker_clauth_wrote() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    let mut config = crate::profile::load_config().expect("read");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    let mine = one_row_picker("mine");
+    hand_set_model_picker(&mine);
+    edit_profile_effort(&mut config, &b, |effort| *effort = Some("high".to_string()))
+        .expect("effort edit");
+    assert_eq!(live_model_picker().as_ref(), Some(&mine), "effort edit");
+    edit_profile_model(&mut config, &b, |models| {
+        models.default = Some("opus".to_string());
+    })
+    .expect("models edit");
+    assert_eq!(live_model_picker().as_ref(), Some(&mine), "models edit");
+    edit_profile_env(&mut config, &b, |env| {
+        env.insert("FOO".to_string(), "bar".to_string());
+    })
+    .expect("env edit");
+    assert_eq!(live_model_picker().as_ref(), Some(&mine), "env edit");
+    edit_profile_preset(&mut config, &b, |_, models, _| {
+        models.sonnet = Some("sonnet-x".to_string());
+        Ok(())
+    })
+    .expect("preset rebind");
+    assert_eq!(live_model_picker().as_ref(), Some(&mine), "preset rebind");
+    edit_profile_endpoint(&mut config, &b, |base_url, api_key| {
+        *base_url = Some("https://api.example.com".to_string());
+        *api_key = Some("sk-ant-test".to_string());
+    })
+    .expect("endpoint edit");
+    assert_eq!(live_model_picker().as_ref(), Some(&mine), "endpoint edit");
+
+    let path = crate::profile::profile_dir(&a)
+        .expect("profile dir")
+        .join("config.toml");
+    let drop_picker = || {
+        let body = std::fs::read_to_string(&path).expect("read config.toml");
+        let (kept, _) = body
+            .rsplit_once("\n[model_picker]\n")
+            .expect("the picker table");
+        std::fs::write(&path, kept).expect("drop the picker by hand");
+    };
+    give_model_picker(&a, "a-model");
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert_eq!(live_model_picker(), Some(one_row_picker("a-model")));
+    drop_picker();
+    edit_profile_effort(&mut config, &a, |effort| *effort = Some("low".to_string()))
+        .expect("effort edit on a");
+    assert_eq!(
+        live_model_picker().as_ref(),
+        Some(&mine),
+        "clauth's own picker leaves once a no longer holds it, and the hand-set one comes back"
+    );
+
+    hand_remove_model_picker();
+    give_model_picker(&a, "a-model");
+    edit_profile_effort(&mut config, &a, |effort| *effort = Some("high".to_string()))
+        .expect("effort edit on a");
+    assert_eq!(live_model_picker(), Some(one_row_picker("a-model")));
+    drop_picker();
+    edit_profile_effort(&mut config, &a, |effort| *effort = Some("low".to_string()))
+        .expect("effort edit on a");
+    assert_eq!(
+        live_model_picker(),
+        None,
+        "clauth's own picker that replaced none leaves once a no longer holds it"
+    );
+}
+
+/// A live picker with no record entry is clauth's only while the record is
+/// silent about it: the record-less first apply removes one equal to an
+/// account's own picker, and keeps one no account holds; once the record
+/// speaks for the live file, an entry-less picker is the user's and stays,
+/// whatever it equals.
+#[test]
+fn a_live_model_picker_without_an_entry_is_clauths_only_while_the_record_is_silent() {
+    let _home = HomeSandbox::new();
+    let names = seed_captured(&["a", "b", "d"]);
+    let [a, b, d] = names.as_slice() else {
+        panic!("three accounts");
+    };
+    give_model_picker(a, "a-model");
+    let mut config = crate::profile::load_config().expect("read");
+    let a_picker = one_row_picker("a-model");
+
+    // Recorded: the record names the marker this apply saw, so an entry-less
+    // picker is the user's even when it equals a's own.
+    assert!(switch_profile_locked(&mut config, b).expect("switch to b"));
+    hand_set_model_picker(&a_picker);
+    assert!(switch_profile_locked(&mut config, d).expect("switch to d"));
+    assert_eq!(
+        live_model_picker(),
+        Some(a_picker),
+        "the record speaks: an entry-less picker equal to a's own is the user's"
+    );
+
+    // Migrating: no record, so an account's own picker reads as clauth's.
+    forget_base_env_record();
+    assert!(switch_profile_locked(&mut config, b).expect("switch to b"));
+    assert_eq!(
+        live_model_picker(),
+        None,
+        "the record-less first apply removes a's own picker"
+    );
+
+    // Migrating, a value no account holds: the user's, kept.
+    let mine = one_row_picker("mine");
+    hand_set_model_picker(&mine);
+    forget_base_env_record();
+    assert!(switch_profile_locked(&mut config, d).expect("switch to d"));
+    assert_eq!(live_model_picker(), Some(mine), "no account holds it");
+}
+
+/// What a switch by a clauth that predates the record does to the picker it
+/// finds: name `to` active and leave `picker` live, writing no record entry.
+fn old_clauth_switches_with_picker(
+    config: &mut AppConfig,
+    to: &crate::profile::ProfileName,
+    picker: &serde_json::Value,
+) {
+    hand_set_model_picker(picker);
+    let mut state = crate::profile::load_app_state().expect("read state");
+    state.active_profile = Some(to.clone());
+    crate::profile::save_app_state(&state).expect("save state");
+    *config = crate::profile::load_config().expect("re-read");
+}
+
+/// After a switch by a clauth that predates the record, a live picker equal
+/// to some account's own is clauth's, with an entry naming another value or
+/// none: a switch onto a picker-less account removes it, or gives back the
+/// hand-set picker the entry saved. One no account holds stays the user's.
+#[test]
+fn a_live_model_picker_an_account_holds_is_clauths_after_an_older_clauths_switch() {
+    let _home = HomeSandbox::new();
+    let names = seed_captured(&["a", "b", "c", "d"]);
+    let [a, b, c, d] = names.as_slice() else {
+        panic!("four accounts");
+    };
+    give_model_picker(a, "a-model");
+    give_model_picker(c, "c-model");
+    let mut config = crate::profile::load_config().expect("read");
+    assert!(switch_profile_locked(&mut config, b).expect("switch to b"));
+
+    // No entry: a's own picker reads as clauth's.
+    old_clauth_switches_with_picker(&mut config, d, &one_row_picker("a-model"));
+    assert!(switch_profile_locked(&mut config, b).expect("switch to b"));
+    assert_eq!(
+        live_model_picker(),
+        None,
+        "an entry-less picker equal to a's own leaves"
+    );
+
+    // No entry, a value no account holds: the user's.
+    let mine = one_row_picker("mine");
+    old_clauth_switches_with_picker(&mut config, d, &mine);
+    assert!(switch_profile_locked(&mut config, b).expect("switch to b"));
+    assert_eq!(
+        live_model_picker().as_ref(),
+        Some(&mine),
+        "an entry-less picker no account holds stays"
+    );
+
+    // An entry naming a's picker and saving `mine`; c's own picker is live.
+    assert!(switch_profile_locked(&mut config, a).expect("switch to a"));
+    old_clauth_switches_with_picker(&mut config, c, &one_row_picker("c-model"));
+    assert!(switch_profile_locked(&mut config, b).expect("switch to b"));
+    assert_eq!(
+        live_model_picker().as_ref(),
+        Some(&mine),
+        "c's own picker leaves and the saved one comes back"
+    );
+
+    // An entry naming a's picker; a value no account holds is live.
+    assert!(switch_profile_locked(&mut config, a).expect("switch to a"));
+    let theirs = one_row_picker("theirs");
+    old_clauth_switches_with_picker(&mut config, d, &theirs);
+    assert!(switch_profile_locked(&mut config, b).expect("switch to b"));
+    assert_eq!(
+        live_model_picker(),
+        Some(theirs),
+        "a picker no account holds stays, whatever the entry saved"
+    );
+}
+
+/// A switch-off keeps a hand-set `modelPicker`, gives back one the departing
+/// account's picker replaced, and leaves clauth's own that replaced none; the
+/// next switch then judges the live value as any switch does.
+#[test]
+fn a_switch_off_puts_back_only_a_model_picker_clauth_replaced() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_model_picker(&a, "a-model");
+    let mut config = crate::profile::load_config().expect("read");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    let mine = one_row_picker("mine");
+    hand_set_model_picker(&mine);
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some()
+    );
+    assert_eq!(
+        live_model_picker().as_ref(),
+        Some(&mine),
+        "switch-off keeps it"
+    );
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(
+        live_model_picker().as_ref(),
+        Some(&mine),
+        "still the user's"
+    );
+
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert_eq!(live_model_picker(), Some(one_row_picker("a-model")));
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some()
+    );
+    assert_eq!(
+        live_model_picker().as_ref(),
+        Some(&mine),
+        "switch-off gives back the hand-set picker a replaced"
+    );
+    let record: serde_json::Value =
+        crate::profile::read_json_file(&base_env_path()).expect("read the record");
+    assert!(
+        record.get("top").is_none(),
+        "the entry retires with the put-back"
+    );
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(
+        live_model_picker().as_ref(),
+        Some(&mine),
+        "and it is the user's again"
+    );
+
+    hand_remove_model_picker();
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some()
+    );
+    assert_eq!(
+        live_model_picker(),
+        Some(one_row_picker("a-model")),
+        "switch-off keeps clauth's own that replaced none"
+    );
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(live_model_picker(), None, "and it is still clauth's after");
+
+    hand_set_model_picker(&mine);
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    let edited = serde_json::json!({"options": [{"model": "a-model", "label": "Mine"}]});
+    hand_set_model_picker(&edited);
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some()
+    );
+    assert_eq!(
+        live_model_picker(),
+        Some(edited),
+        "switch-off keeps a picker the user edited over clauth's"
+    );
+    assert!(
+        base_env_record().get("top").is_none(),
+        "and retires the entry the user's edit left unclaimed"
+    );
+    let own = one_row_picker("a-model");
+    hand_set_model_picker(&own);
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(
+        live_model_picker(),
+        Some(own),
+        "a's own picker, set by hand again, is the user's"
+    );
+}
+
+/// A switch-off retires the recorded picker entry over a live picker the user
+/// deleted too: a later hand-set equal to the departed account's own is the
+/// user's, not clauth's.
+#[test]
+fn a_switch_off_retires_the_recorded_picker_entry_over_a_deleted_picker() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_model_picker(&a, "a-model");
+    let mut config = crate::profile::load_config().expect("read");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    hand_set_model_picker(&one_row_picker("mine"));
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    hand_remove_model_picker();
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some()
+    );
+    assert_eq!(live_model_picker(), None, "the user's deletion stands");
+    assert!(
+        base_env_record().get("top").is_none(),
+        "and the entry retires"
+    );
+    let own = one_row_picker("a-model");
+    hand_set_model_picker(&own);
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(
+        live_model_picker(),
+        Some(own),
+        "a's own picker, set by hand again, is the user's"
+    );
+}
+
+/// A switch-off retires a recorded picker entry that saved no value once the
+/// user owns the live picker: over the user's edit, and over a deletion.
+#[test]
+fn a_switch_off_retires_a_no_base_entry_over_a_user_owned_picker() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_model_picker(&a, "a-model");
+    let mut config = crate::profile::load_config().expect("read");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    // No live picker: the entry saves no `base`.
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    let edited = serde_json::json!({"options": [{"model": "a-model", "label": "Mine"}]});
+    hand_set_model_picker(&edited);
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some()
+    );
+    assert_eq!(
+        live_model_picker(),
+        Some(edited),
+        "switch-off keeps the user's edit"
+    );
+    assert!(
+        base_env_record().get("top").is_none(),
+        "and retires the entry over it"
+    );
+    let own = one_row_picker("a-model");
+    hand_set_model_picker(&own);
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(
+        live_model_picker(),
+        Some(own.clone()),
+        "a's own picker, set by hand, is the user's"
+    );
+
+    // Over the user's deletion too.
+    hand_remove_model_picker();
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    hand_remove_model_picker();
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("switch off")
+            .is_some()
+    );
+    assert_eq!(live_model_picker(), None, "the deletion stands");
+    assert!(
+        base_env_record().get("top").is_none(),
+        "the entry retires over the deletion too"
+    );
+    hand_set_model_picker(&own);
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    assert_eq!(
+        live_model_picker(),
+        Some(own),
+        "and a's own stays the user's"
+    );
+}
+
+/// A switch-off over a `~/.clauth/base-env.json` that does not read, with a
+/// live picker whose saved value only the record holds, lands and says it
+/// could not put it back, leaving the record as it was.
+#[test]
+fn a_switch_off_over_an_unreadable_record_with_a_live_picker_says_so() {
+    let _home = HomeSandbox::new();
+    let (a, b) = seed_two_captured();
+    give_model_picker(&a, "a-model");
+    let mut config = crate::profile::load_config().expect("read");
+    assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
+    hand_set_model_picker(&one_row_picker("mine"));
+    assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
+    std::fs::write(base_env_path(), "{ torn").expect("tear the record");
+    // The parse failure comes off the same read the put-back makes.
+    let read_error = crate::profile::read_json_file::<serde_json::Value>(&base_env_path())
+        .expect_err("control: the torn record does not parse");
+    let lines = crate::logline::LogLines::new();
+    let _capture = lines.capture_here();
+    assert!(
+        switch_off_locked(&mut config)
+            .expect("the switch-off lands")
+            .is_some()
+    );
+    assert_eq!(
+        std::fs::read_to_string(base_env_path()).expect("read the record"),
+        "{ torn",
+        "the record is as it was"
+    );
+    assert_eq!(
+        lines.snapshot(),
+        [format!(
+            "clauth: switched off, but could not put back the settings.json values a \
+             covered: {}: {read_error:#}; the next switch that lands puts them back",
+            base_env_refusal()
+        )],
+        "one line, naming the account and the record's refusal"
+    );
+}
+
+/// The refusal of a `~/.clauth/base-env.json` that does not read.
+fn base_env_refusal() -> String {
+    format!(
+        "{} holds your own ~/.claude/settings.json values that clauth replaced (env \
+         values, model keys, per-model effort levels, the modelPicker); repair it (removing \
+         it gives those values up)",
+        base_env_path().display()
+    )
+}
+
+/// An active proxy account's delete decides the live apply's refusals before
+/// the irreversible proxy request: a `~/.clauth/base-env.json` that does not
+/// read, with a live picker the blank apply must judge, refuses the delete
+/// with nothing deleted and no request reaching the proxy.
+#[test]
+fn a_proxy_delete_with_an_unreadable_record_refuses_before_any_proxy_request() {
+    let _home = HomeSandbox::new();
+    let (listener, base) = crate::testutil::deaf_listener();
+    let port = listener.local_addr().expect("listener addr").port();
+    let registry = crate::proxy::registry_path().expect("registry path");
+    std::fs::create_dir_all(registry.parent().expect("registry dir")).expect("registry dir");
+    std::fs::write(
+        &registry,
+        format!("[stub]\nport = {port}\nenabled = true\n"),
+    )
+    .expect("register the proxy");
+    crate::proxy::ensure_proxy_token(&crate::proxy::Service::parse("stub").expect("service"))
+        .expect("mint the admin token");
+    let name = ProfileName::from("px");
+    let profile = Profile::new(
+        name.to_string(),
+        Some(base),
+        Some("sk-ant-test".to_string()),
+    );
+    save_profile(&profile).expect("save the profile");
+    let record = crate::profile::ProxyAccount {
+        service: crate::proxy::Service::parse("stub").expect("service"),
+        account: "acct-1".to_string(),
+    };
+    crate::profile::write_proxy_record(&name, &record).expect("write the proxy record");
+    let state = AppState {
+        profiles: vec![name.clone()],
+        active_profile: Some(name.clone()),
+        ..AppState::default()
+    };
+    crate::profile::save_app_state(&state).expect("persist the state");
+    hand_set_model_picker(&one_row_picker("mine"));
+    std::fs::write(base_env_path(), "{ torn").expect("tear the record");
+    let mut config = crate::profile::load_config().expect("read the config");
+
+    let rotation = rotation_guard_for_mutation(&name).expect("rotation guard");
+    let err = delete_proxy_profile(&mut config, &name, true, &rotation, &record)
+        .expect_err("the delete refuses");
+    drop(rotation);
+
+    assert_eq!(err.to_string(), base_env_refusal());
+    assert!(config.find(&name).is_some(), "the profile stays");
+    crate::testutil::assert_nothing_sent(&listener);
+}
+
+/// A live apply whose only record need is the account's own `modelPicker`
+/// refuses a record it cannot read: the entry the apply would write is the
+/// only proof a later switch-away has that the picker is clauth's.
+#[test]
+fn a_picker_only_apply_refuses_a_record_it_cannot_read() {
+    let _home = HomeSandbox::new();
+    let path = crate::claude::claude_settings_path().expect("settings path");
+    crate::profile::atomic_write(&path, "{}").expect("seed a live settings file");
+    let mut profile = Profile::new("a".to_string(), None, None);
+    profile.model_picker = Some(crate::profile::ModelPicker {
+        replace_built_in: None,
+        options: vec![crate::profile::ModelPickerOption {
+            model: "a-model".to_string(),
+            ..Default::default()
+        }],
+    });
+    std::fs::create_dir_all(crate::profile::clauth_dir().expect("clauth dir"))
+        .expect("create ~/.clauth");
+    std::fs::write(base_env_path(), "{ torn").expect("tear the record");
+
+    let err = crate::claude::apply_profile_to_claude_settings(&profile, &[])
+        .expect_err("an unreadable record could hide the picker clauth wrote");
+    assert!(format!("{err:#}").contains("base-env.json"), "{err:#}");
+    assert_eq!(err.to_string(), base_env_refusal(), "it names the picker");
+    assert_eq!(
+        std::fs::read_to_string(base_env_path()).expect("read the record"),
+        "{ torn",
+        "the refused apply left the record alone"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read the live file"),
+        "{}",
+        "the live file is as seeded"
+    );
+
+    forget_base_env_record();
+    crate::claude::apply_profile_to_claude_settings(&profile, &[])
+        .expect("the same apply, no record");
+    assert_eq!(
+        live_settings().get("modelPicker"),
+        Some(&one_row_picker("a-model")),
+        "control: the picker lands once the record is readable"
+    );
+}
+
+/// A live apply whose only record need is the account's own per-model levels
+/// refuses a record it cannot read: the entries the apply would write carry
+/// the levels back on the next switch-away.
+#[test]
+fn a_levels_only_apply_refuses_a_record_it_cannot_read() {
+    let _home = HomeSandbox::new();
+    let path = crate::claude::claude_settings_path().expect("settings path");
+    crate::profile::atomic_write(&path, "{}").expect("seed a live settings file");
+    let mut profile = Profile::new("a".to_string(), None, None);
+    profile
+        .model_effort
+        .insert("opus".to_string(), "high".to_string());
+    std::fs::create_dir_all(crate::profile::clauth_dir().expect("clauth dir"))
+        .expect("create ~/.clauth");
+    std::fs::write(base_env_path(), "{ torn").expect("tear the record");
+
+    let err = crate::claude::apply_profile_to_claude_settings(&profile, &[])
+        .expect_err("an unreadable record could hide a level clauth wrote");
+    assert!(format!("{err:#}").contains("base-env.json"), "{err:#}");
+    assert_eq!(
+        std::fs::read_to_string(base_env_path()).expect("read the record"),
+        "{ torn",
+        "the refused apply left the record alone"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read the live file"),
+        "{}",
+        "the live file is as seeded"
+    );
+
+    forget_base_env_record();
+    crate::claude::apply_profile_to_claude_settings(&profile, &[])
+        .expect("the same apply, no record");
+    assert_eq!(
+        live_settings()["modelSettings"]["opus"]["effortLevel"],
+        serde_json::json!("high"),
+        "control: the level lands once the record is readable"
     );
 }

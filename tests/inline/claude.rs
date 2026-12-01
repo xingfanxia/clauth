@@ -469,107 +469,45 @@ fn build_settings_writes_model_knobs() {
     );
 }
 
-/// A row-less profile removes `advisorModel` from the base, the way it removes
-/// `model`: the advisor is clauth-owned, so a profile without the row runs with
-/// it off instead of inheriting a hand-set or earlier profile's value. This is
-/// the one place a global `advisorModel` is dropped on a switch or start.
+/// A row-less profile removes an `advisorModel` clauth wrote, the way it
+/// removes such a `model`, so it never inherits an earlier profile's advisor;
+/// one set by hand or with `/advisor` stays. A row replaces either.
 #[test]
-fn build_settings_removes_advisor_model_when_the_profile_has_no_advisor_row() {
-    // The removal asks profiles.toml whether to keep the slot.
+fn build_settings_removes_only_an_advisor_model_clauth_wrote_when_the_profile_has_no_row() {
     let _home = HomeSandbox::new();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let base = tmp.path().join("settings.json");
+    let live = claude_settings_path().expect("settings path");
+    fs::create_dir_all(live.parent().expect("parent")).expect("mkdir ~/.claude");
     fs::write(
-        &base,
+        &live,
         r#"{"advisorModel":"opus","permissions":{"allow":["Bash"]}}"#,
     )
-    .expect("seed base settings");
+    .expect("seed live settings");
     let profile = crate::profile::Profile::new("p".to_string(), None, None);
-    let json = build_claude_settings_json(Some(&base), &profile, &[]).expect("build settings");
+    let json = build_claude_settings_json(Some(&live), &profile, &[]).expect("build settings");
     let v: serde_json::Value = serde_json::from_str(&json).expect("parse settings");
-    assert!(v.get("advisorModel").is_none(), "no row → no advisorModel");
+    assert_eq!(v["advisorModel"], "opus", "a hand-set advisor stays");
+
+    let mut wrote = crate::profile::Profile::new("w".to_string(), None, None);
+    wrote.models.advisor = Some("sonnet".to_string());
+    apply_profile_to_claude_settings(&wrote, &[]).expect("clauth writes an advisor row");
+    let json = build_claude_settings_json(Some(&live), &profile, &[]).expect("build settings");
+    let v: serde_json::Value = serde_json::from_str(&json).expect("parse settings");
+    assert!(
+        v.get("advisorModel").is_none(),
+        "no row → the advisor clauth wrote leaves"
+    );
     assert_eq!(
         v["permissions"]["allow"][0], "Bash",
         "other top-level keys survive"
     );
 
     // With the row set, the base value is replaced rather than kept.
+    let base = live;
     let mut with_row = crate::profile::Profile::new("p".to_string(), None, None);
     with_row.models.advisor = Some("claude-opus-5-5".to_string());
     let json = build_claude_settings_json(Some(&base), &with_row, &[]).expect("build settings");
     let v: serde_json::Value = serde_json::from_str(&json).expect("parse settings");
     assert_eq!(v["advisorModel"], "claude-opus-5-5");
-}
-
-/// `keep_unset_models` in profiles.toml: a model slot the profile leaves unset
-/// keeps the value the settings file holds (a model the user picked with
-/// `/model`, a hand-set subagent pin), where the default removes it; a slot the
-/// profile sets is written either way.
-#[test]
-fn keep_unset_models_leaves_the_settings_files_own_model_slots() {
-    let home = HomeSandbox::new();
-    let clauth = home.home().join(".clauth");
-    fs::create_dir_all(&clauth).expect("create .clauth");
-    let base = home.home().join("settings.json");
-    fs::write(
-        &base,
-        r#"{"model":"claude-fable-5-2","advisorModel":"opus","env":{"CLAUDE_CODE_SUBAGENT_MODEL":"claude-opus-5-5","ANTHROPIC_DEFAULT_OPUS_MODEL":"claude-opus-5-5","OTHER":"x"}}"#,
-    )
-    .expect("seed base settings");
-    let build = |profile: &crate::profile::Profile| -> serde_json::Value {
-        let json = build_claude_settings_json(Some(&base), profile, &[]).expect("build settings");
-        serde_json::from_str(&json).expect("parse settings")
-    };
-    let rowless = crate::profile::Profile::new("p".to_string(), None, None);
-
-    // Off (no profiles.toml, then the key spelled out): every unset slot goes.
-    for state in [None, Some("profiles = []\nkeep_unset_models = false\n")] {
-        if let Some(state) = state {
-            fs::write(clauth.join("profiles.toml"), state).expect("write profiles.toml");
-        }
-        let v = build(&rowless);
-        assert!(
-            v.get("model").is_none(),
-            "off: an unset default removes `model`"
-        );
-        assert!(v.get("advisorModel").is_none());
-        assert!(v["env"].get("CLAUDE_CODE_SUBAGENT_MODEL").is_none());
-        assert!(v["env"].get("ANTHROPIC_DEFAULT_OPUS_MODEL").is_none());
-        assert_eq!(v["env"]["OTHER"], "x");
-    }
-
-    fs::write(
-        clauth.join("profiles.toml"),
-        "profiles = []\nkeep_unset_models = true\n",
-    )
-    .expect("write profiles.toml");
-    let v = build(&rowless);
-    assert_eq!(
-        v["model"], "claude-fable-5-2",
-        "on: the file's own model stays"
-    );
-    assert_eq!(v["advisorModel"], "opus");
-    assert_eq!(v["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "claude-opus-5-5");
-    assert_eq!(v["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "claude-opus-5-5");
-    assert!(
-        v["env"].get("ANTHROPIC_DEFAULT_FABLE_MODEL").is_none(),
-        "a slot neither side sets stays absent",
-    );
-
-    // A slot the profile sets still replaces the file's value; the rest stay.
-    let mut with_rows = crate::profile::Profile::new("p".to_string(), None, None);
-    with_rows.models.default = Some("opusplan".to_string());
-    with_rows.models.subagent = Some("claude-haiku-4-5".to_string());
-    let v = build(&with_rows);
-    assert_eq!(v["model"], "opusplan");
-    assert_eq!(v["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "claude-haiku-4-5");
-    assert_eq!(v["advisorModel"], "opus");
-    assert_eq!(v["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "claude-opus-5-5");
-
-    // The demand reader sees the same overlay the builder writes.
-    let sources = runtime_model_sources(Some(&base), &rowless, &[]);
-    assert_eq!(sources.model.as_deref(), Some("claude-fable-5-2"));
-    assert_eq!(sources.env_subagent.as_deref(), Some("claude-opus-5-5"));
 }
 
 /// The advisor row alone is a non-empty model block, so a profile that sets
@@ -616,9 +554,10 @@ fn every_effort_value_rides_the_env_override_alone() {
     }
 }
 
-/// An empty value reads as no value at startup and returns a running session to
-/// the model default, where removing the key leaves it on the old value, so an
-/// account with no effort writes `""`.
+/// An empty value is no value, so a running session falls back to a level set
+/// with `/effort`, else the per-model level its own settings held for the model
+/// when it started, else the model default; removing the key instead leaves it
+/// on the old value, so an account with no effort writes `""`.
 #[test]
 fn an_unset_effort_writes_an_empty_env_override() {
     let v = built_with_effort(None, None);
@@ -696,20 +635,23 @@ fn a_tier_override_alone_is_enough_to_write_settings() {
     assert_eq!(v["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"], "claude-fable-5");
 }
 
-// A profile with no model config must strip a previous profile's model knobs
-// from the base settings.json, so a switch never inherits stale model routing.
+// A profile with no model config must strip the model knobs a previous
+// profile had clauth write into the base settings.json, so a switch never
+// inherits stale model routing.
 #[test]
 fn build_settings_clears_stale_model_knobs() {
     // `KEEP` is a custom key the profile lacks, so the build consults the
     // saved base values under `~/.clauth`.
     let _home = HomeSandbox::new();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let base = tmp.path().join("settings.json");
-    fs::write(
-        &base,
-        r#"{"model":"opus","env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"old","ANTHROPIC_DEFAULT_FABLE_MODEL":"old","CLAUDE_CODE_SUBAGENT_MODEL":"old","KEEP":"1"}}"#,
-    )
-    .expect("seed base settings");
+    let base = claude_settings_path().expect("settings path");
+    fs::create_dir_all(base.parent().expect("parent")).expect("mkdir ~/.claude");
+    fs::write(&base, r#"{"env":{"KEEP":"1"}}"#).expect("seed live settings");
+    let mut previous = crate::profile::Profile::new("old".to_string(), None, None);
+    previous.models.default = Some("opus".to_string());
+    previous.models.opus = Some("old".to_string());
+    previous.models.fable = Some("old".to_string());
+    previous.models.subagent = Some("old".to_string());
+    apply_profile_to_claude_settings(&previous, &[]).expect("the previous profile's apply");
     let profile = crate::profile::Profile::new("p".to_string(), None, None); // empty models
     let json = build_claude_settings_json(Some(&base), &profile, &[]).expect("build settings");
     let v: serde_json::Value = serde_json::from_str(&json).expect("parse settings");
@@ -6222,19 +6164,21 @@ fn the_sign_out_skips_its_destructive_read_degrade_only_over_a_locked_keychain()
 /// follows the session, not the global live settings.
 #[test]
 fn runtime_model_sources_read_the_runtime_models_and_drop_a_missing_default() {
-    // The removal asks profiles.toml whether to keep the slot.
     let _home = HomeSandbox::new();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let base = tmp.path().join("settings.json");
+    let base = claude_settings_path().expect("settings path");
+    fs::create_dir_all(base.parent().expect("parent")).expect("mkdir ~/.claude");
     fs::write(
         &base,
-        r#"{"model":"opus","fallbackModel":["claude-sonnet-5",7,null,"haiku"],"env":{"CLAUDE_CODE_SUBAGENT_MODEL":"claude-haiku-4-5"}}"#,
+        r#"{"fallbackModel":["claude-sonnet-5",7,null,"haiku"]}"#,
     )
     .expect("seed base settings");
 
     let mut profile = crate::profile::Profile::new("p".to_string(), None, None);
     profile.models.default = Some("opus".to_string());
     profile.models.subagent = Some("claude-haiku-4-5".to_string());
+    // clauth writes the model and subagent into the live file, so a member
+    // without the rows drops them.
+    apply_profile_to_claude_settings(&profile, &[]).expect("live apply");
     let src = runtime_model_sources(Some(base.as_path()), &profile, &[]);
     assert_eq!(src.model.as_deref(), Some("opus"));
     assert_eq!(
@@ -9351,6 +9295,455 @@ fn an_unparseable_saved_record_refuses_the_uncover_without_quoting_it() {
     );
 }
 
+// ── model keys: an unset row removes only the value clauth wrote ────────────
+
+/// Every settings key a `[models]` row writes, with whether it rides `env`.
+const EVERY_MODEL_KEY: [(&str, bool); 7] = [
+    ("model", false),
+    ("advisorModel", false),
+    ("ANTHROPIC_DEFAULT_OPUS_MODEL", true),
+    ("ANTHROPIC_DEFAULT_SONNET_MODEL", true),
+    ("ANTHROPIC_DEFAULT_HAIKU_MODEL", true),
+    ("ANTHROPIC_DEFAULT_FABLE_MODEL", true),
+    ("CLAUDE_CODE_SUBAGENT_MODEL", true),
+];
+
+/// A profile with a row for every model key, each `"{tag}-{key}"`.
+fn every_model_row(name: &str, tag: &str) -> Profile {
+    let mut profile = Profile::new(name.to_string(), None, None);
+    let row = |key: &str| Some(format!("{tag}-{key}"));
+    let models = &mut profile.models;
+    models.default = row("model");
+    models.advisor = row("advisorModel");
+    models.opus = row("ANTHROPIC_DEFAULT_OPUS_MODEL");
+    models.sonnet = row("ANTHROPIC_DEFAULT_SONNET_MODEL");
+    models.haiku = row("ANTHROPIC_DEFAULT_HAIKU_MODEL");
+    models.fable = row("ANTHROPIC_DEFAULT_FABLE_MODEL");
+    models.subagent = row("CLAUDE_CODE_SUBAGENT_MODEL");
+    profile
+}
+
+/// Each model key's value in `settings`, in [`EVERY_MODEL_KEY`] order.
+fn model_values(settings: &serde_json::Value) -> Vec<Option<String>> {
+    EVERY_MODEL_KEY
+        .iter()
+        .map(|&(key, in_env)| {
+            let held = if in_env {
+                settings["env"].get(key)
+            } else {
+                settings.get(key)
+            };
+            held.and_then(|v| v.as_str()).map(str::to_string)
+        })
+        .collect()
+}
+
+/// `"{tag}-{key}"` for every model key, as [`model_values`] reads them.
+fn tagged_models(tag: &str) -> Vec<Option<String>> {
+    EVERY_MODEL_KEY
+        .iter()
+        .map(|(key, _)| Some(format!("{tag}-{key}")))
+        .collect()
+}
+
+fn live_settings_value() -> serde_json::Value {
+    read_json_file(&claude_settings_path().expect("settings path")).expect("live settings")
+}
+
+/// Hand-edit every model key of the live file to `"{tag}-{key}"`, as a
+/// `/model` pick or an edit in an editor would.
+fn hand_set_every_live_model(tag: &str) {
+    let mut live = live_settings_value();
+    for (key, in_env) in EVERY_MODEL_KEY {
+        let value = serde_json::json!(format!("{tag}-{key}"));
+        if in_env {
+            live["env"][key] = value;
+        } else {
+            live[key] = value;
+        }
+    }
+    atomic_write(
+        &claude_settings_path().expect("settings path"),
+        serde_json::to_string(&live).expect("ser"),
+    )
+    .expect("hand-edit live settings");
+}
+
+fn seed_live_settings(json: &str) {
+    let path = claude_settings_path().expect("settings path");
+    fs::create_dir_all(path.parent().expect("parent")).expect("mkdir ~/.claude");
+    atomic_write(&path, json).expect("seed live settings");
+}
+
+fn built_over_live(profile: &Profile) -> serde_json::Value {
+    let json = build_claude_settings_json(
+        Some(&claude_settings_path().expect("settings path")),
+        profile,
+        &[],
+    )
+    .expect("build settings");
+    serde_json::from_str(&json).expect("parse settings")
+}
+
+/// The live apply behind a switch: every model value clauth wrote leaves on
+/// an account without the rows (a preset's ids never follow onto it), every
+/// value the user set instead stays, and a row still writes over either; the
+/// user's value it wrote over comes back on the next account without rows.
+#[test]
+fn an_unset_model_row_removes_only_the_value_clauth_wrote_live() {
+    let _home = HomeSandbox::new();
+    seed_live_settings(r#"{"theme":"dark"}"#);
+    let rowless = Profile::new("plain".to_string(), None, None);
+
+    apply_profile_to_claude_settings(&every_model_row("preset", "preset"), &[]).expect("rows");
+    assert_eq!(
+        model_values(&live_settings_value()),
+        tagged_models("preset")
+    );
+    apply_profile_to_claude_settings(&rowless, &[]).expect("rowless");
+    assert_eq!(
+        model_values(&live_settings_value()),
+        vec![None; 7],
+        "every value clauth wrote leaves"
+    );
+    assert_eq!(live_settings_value()["theme"], "dark", "other keys stay");
+
+    apply_profile_to_claude_settings(&every_model_row("preset", "preset"), &[]).expect("rows");
+    hand_set_every_live_model("mine");
+    apply_profile_to_claude_settings(&rowless, &[]).expect("rowless");
+    assert_eq!(
+        model_values(&live_settings_value()),
+        tagged_models("mine"),
+        "every value the user set stays"
+    );
+
+    apply_profile_to_claude_settings(&every_model_row("other", "other"), &[]).expect("rows");
+    assert_eq!(
+        model_values(&live_settings_value()),
+        tagged_models("other"),
+        "a row writes over the user's value"
+    );
+    apply_profile_to_claude_settings(&rowless, &[]).expect("rowless");
+    assert_eq!(model_values(&live_settings_value()), tagged_models("mine"));
+}
+
+/// A `clauth start` copy and the start walk's demand read build over the live
+/// file with the same rule: the user's `/model` pick follows a member without
+/// a `default` row, the active account's own rows do not. An isolated build
+/// has no base and keeps nothing.
+#[test]
+fn a_shared_start_build_keeps_the_users_model_and_drops_the_ones_clauth_wrote() {
+    let _home = HomeSandbox::new();
+    seed_live_settings("{}");
+    apply_profile_to_claude_settings(&every_model_row("active", "active"), &[]).expect("rows");
+    let mut live = live_settings_value();
+    live["model"] = serde_json::json!("pick");
+    atomic_write(
+        &claude_settings_path().expect("settings path"),
+        serde_json::to_string(&live).expect("ser"),
+    )
+    .expect("a /model pick");
+
+    let member = Profile::new("member".to_string(), None, None);
+    let mut expected = vec![None; 7];
+    expected[0] = Some("pick".to_string());
+    assert_eq!(model_values(&built_over_live(&member)), expected);
+
+    let demand = runtime_model_sources(
+        Some(&claude_settings_path().expect("settings path")),
+        &member,
+        &[],
+    );
+    assert_eq!(demand.model.as_deref(), Some("pick"));
+    assert_eq!(demand.advisor, None, "the active account's advisor row");
+    assert_eq!(
+        demand.env_subagent, None,
+        "the active account's subagent row"
+    );
+    assert_eq!(demand.env_opus, None, "the active account's opus remap");
+
+    let isolated = runtime_model_sources(None, &member, &[]);
+    assert_eq!(isolated.model, None, "an isolated build keeps nothing");
+}
+
+/// A record that does not parse refuses a build that must decide whether a
+/// model value clauth may have written leaves, live or for a session, without
+/// quoting the record and leaving the live file as it was. A live apply that
+/// writes a model row refuses too, since no entry could say clauth wrote it; a
+/// session build over the same record lands.
+#[test]
+fn an_unparseable_record_refuses_a_model_removal_it_would_decide() {
+    let _home = HomeSandbox::new();
+    seed_live_settings("{}");
+    apply_profile_to_claude_settings(&every_model_row("preset", "preset"), &[]).expect("rows");
+    atomic_write_600(&saved_base_env_record(), r#"{"models":"sk-saved-secret""#)
+        .expect("seed a torn record");
+    let rowless = Profile::new("plain".to_string(), None, None);
+
+    let error = apply_profile_to_claude_settings(&rowless, &[])
+        .expect_err("an unreadable record refuses the removal");
+    let text = format!("{error:#}");
+    assert!(text.contains("base-env.json"), "names the record: {text}");
+    assert!(!text.contains("sk-saved-secret"), "never quotes it");
+    assert_eq!(
+        model_values(&live_settings_value()),
+        tagged_models("preset"),
+        "the refused write leaves the live file as it was"
+    );
+    build_claude_settings_json(
+        Some(&claude_settings_path().expect("settings path")),
+        &rowless,
+        &[],
+    )
+    .expect_err("a session build refuses the same decision");
+
+    let live_before = model_values(&live_settings_value());
+    let error = apply_profile_to_claude_settings(&every_model_row("other", "other"), &[])
+        .expect_err("a live apply that writes a model row refuses");
+    assert!(format!("{error:#}").contains("base-env.json"), "{error:#}");
+    assert_eq!(
+        model_values(&live_settings_value()),
+        live_before,
+        "the refused apply leaves the live file as it was"
+    );
+    let copy = build_claude_settings_json(
+        Some(&claude_settings_path().expect("settings path")),
+        &every_model_row("other", "other"),
+        &[],
+    )
+    .expect("a session build over the same record lands");
+    assert!(
+        copy.contains("other-model"),
+        "the session copy carries the rows: {copy}"
+    );
+}
+
+/// With no record at all (the first build after an upgrade, before any live
+/// apply recorded a model), a model value is the user's unless an outgoing
+/// account's own row is that value; with none active, every account counts,
+/// and with no accounts nothing does.
+#[test]
+fn with_no_record_a_hand_set_model_stays() {
+    let _home = HomeSandbox::new();
+    seed_live_settings(r#"{"model":"pick","env":{"CLAUDE_CODE_SUBAGENT_MODEL":"mine"}}"#);
+    assert!(!saved_base_env_record().exists(), "control: no record");
+    let rowless = Profile::new("plain".to_string(), None, None);
+    let mut expected = vec![None; 7];
+    expected[0] = Some("pick".to_string());
+    expected[6] = Some("mine".to_string());
+    assert_eq!(
+        model_values(&built_over_live(&rowless)),
+        expected,
+        "a session build keeps both"
+    );
+    apply_profile_to_claude_settings(&rowless, &[]).expect("rowless");
+    assert_eq!(model_values(&live_settings_value()), expected);
+    let record: serde_json::Value =
+        read_json_file(&saved_base_env_record()).expect("the apply stamps the record");
+    assert_eq!(
+        record["models"],
+        serde_json::json!({}),
+        "and records no model"
+    );
+}
+
+/// A crash between the record's pre-write and the live write never turns
+/// clauth's value into the user's: a removal that did not land, and a row
+/// that replaced another but did not land, both still leave on the retry.
+#[test]
+fn a_failed_live_write_leaves_clauths_model_values_clauths() {
+    let home = HomeSandbox::new();
+    seed_live_settings("{}");
+    let rowless = Profile::new("plain".to_string(), None, None);
+    apply_profile_to_claude_settings(&every_model_row("preset", "preset"), &[]).expect("rows");
+
+    {
+        let _fault = FailLiveSettingsWrite::new(&home);
+        apply_profile_to_claude_settings(&rowless, &[]).expect_err("the removal fails");
+    }
+    assert_eq!(
+        model_values(&live_settings_value()),
+        tagged_models("preset")
+    );
+    apply_profile_to_claude_settings(&rowless, &[]).expect("retry");
+    assert_eq!(model_values(&live_settings_value()), vec![None; 7]);
+
+    apply_profile_to_claude_settings(&every_model_row("preset", "preset"), &[]).expect("rows");
+    {
+        let _fault = FailLiveSettingsWrite::new(&home);
+        apply_profile_to_claude_settings(&every_model_row("other", "other"), &[])
+            .expect_err("the replacement fails");
+    }
+    assert_eq!(
+        model_values(&live_settings_value()),
+        tagged_models("preset")
+    );
+    apply_profile_to_claude_settings(&rowless, &[]).expect("rowless");
+    assert_eq!(
+        model_values(&live_settings_value()),
+        vec![None; 7],
+        "the value the failed write would have replaced is still clauth's"
+    );
+}
+
+/// A v1 record holding `models` (the shape the model-key change's own commits
+/// wrote) still has its digests honoured: a switch removes the model value
+/// clauth wrote and keeps a value the record does not name.
+#[test]
+fn a_v1_record_holding_models_keeps_the_removal_it_judged() {
+    let _home = HomeSandbox::new();
+    seed_live_settings(r#"{"model":"clauths-model","advisorModel":"mine"}"#);
+    // The SHA-256 of the JSON value `"clauths-model"`, pinned as a known
+    // answer so a change to the digest format reds here.
+    let record = serde_json::json!({
+        "v": 1,
+        "active": "a",
+        "migrating": false,
+        "keys": {},
+        "models": {"model": {"wrote": "9b4b4e004290fa2f9c0c695205f229cf3d46dc95fd1b8d1fa52ab689ae104505"}},
+    });
+    atomic_write_600(
+        &saved_base_env_record(),
+        serde_json::to_string(&record).expect("ser"),
+    )
+    .expect("seed a v1 record holding models");
+    apply_profile_to_claude_settings(&Profile::new("plain".to_string(), None, None), &[])
+        .expect("rowless");
+    let live = live_settings_value();
+    assert_eq!(
+        live.get("model"),
+        None,
+        "the value clauth wrote leaves: {live}"
+    );
+    assert_eq!(
+        live["advisorModel"], "mine",
+        "a value the record does not name stays: {live}"
+    );
+}
+
+/// A v1 record with no `models` (the shape a clauth before the v2 bump wrote)
+/// still reads as the migration: the one account it names has its own model
+/// value removed, and another account's own value stays.
+#[test]
+fn a_v1_record_without_models_reads_as_the_migration() {
+    let _home = HomeSandbox::new();
+    save_profile(&every_model_row("a", "preset")).expect("save the account the record names");
+    save_profile(&every_model_row("c", "c")).expect("save another account");
+    let state = crate::profile::AppState {
+        profiles: vec!["a".into(), "c".into()],
+        ..crate::profile::AppState::default()
+    };
+    crate::profile::save_app_state(&state).expect("persist the roster");
+    seed_live_settings(r#"{"model":"preset-model","advisorModel":"c-advisorModel"}"#);
+    atomic_write_600(
+        &saved_base_env_record(),
+        r#"{"v":1,"active":"a","migrating":true,"keys":{}}"#,
+    )
+    .expect("seed a v1 record without models");
+    apply_profile_to_claude_settings(&Profile::new("plain".to_string(), None, None), &[])
+        .expect("rowless");
+    let live = live_settings_value();
+    assert_eq!(
+        live.get("model"),
+        None,
+        "the recorded account's own value leaves: {live}"
+    );
+    assert_eq!(
+        live["advisorModel"], "c-advisorModel",
+        "another account's own value stays: only the recorded account was judged: {live}"
+    );
+}
+
+/// A v1 record holding `model_effort`, a field no v1 writer knew, is refused
+/// as the unreadable record it is: a build that must judge a model key writes
+/// neither file.
+#[test]
+fn a_v1_record_holding_model_effort_is_refused() {
+    let _home = HomeSandbox::new();
+    seed_live_settings(r#"{"model":"pick"}"#);
+    atomic_write_600(
+        &saved_base_env_record(),
+        r#"{"v":1,"active":"a","migrating":false,"keys":{},"model_effort":{"model":{"wrote":"sk-v1-secret"}}}"#,
+    )
+    .expect("seed a v1 record with a v2-only field");
+    let settings = claude_settings_path().expect("settings path");
+    let live_before = fs::read(&settings).expect("read the live file");
+    let record_before = fs::read(saved_base_env_record()).expect("read the record");
+    let error =
+        apply_profile_to_claude_settings(&Profile::new("plain".to_string(), None, None), &[])
+            .expect_err("a v1 record holding model_effort is refused");
+    let text = format!("{error:#}");
+    assert!(text.contains("base-env.json"), "names the record: {text}");
+    assert!(
+        !text.contains("sk-v1-secret"),
+        "never quotes a saved value: {text}"
+    );
+    assert_eq!(
+        live_settings_value()["model"],
+        "pick",
+        "the refused write leaves the live file as it was"
+    );
+    assert_eq!(
+        fs::read(&settings).expect("read the live file"),
+        live_before,
+        "the live file's bytes stay as they were"
+    );
+    assert_eq!(
+        fs::read(saved_base_env_record()).expect("read the record"),
+        record_before,
+        "and so do the record's"
+    );
+}
+
+/// A record written before `marker` existed reads as it always did: its open
+/// migration judges the live file against the account it names whatever the
+/// marker says, so a value only another account writes stays the user's.
+/// From that apply on, the record names the marker it saw.
+#[test]
+fn a_record_without_the_marker_field_reads_as_before() {
+    let _home = HomeSandbox::new();
+    save_profile(&every_model_row("a", "a")).expect("save the account the record names");
+    save_profile(&Profile::new("b".to_string(), None, None)).expect("save the active account");
+    save_profile(&every_model_row("c", "c")).expect("save another account");
+    let state = crate::profile::AppState {
+        profiles: vec!["a".into(), "b".into(), "c".into()],
+        active_profile: Some("b".into()),
+        ..crate::profile::AppState::default()
+    };
+    crate::profile::save_app_state(&state).expect("persist the roster");
+    seed_live_settings(r#"{"model":"a-model","advisorModel":"c-advisorModel"}"#);
+    atomic_write_600(
+        &saved_base_env_record(),
+        r#"{"v":2,"active":"a","migrating":true,"keys":{}}"#,
+    )
+    .expect("seed a record without the marker field");
+    apply_profile_to_claude_settings(&Profile::new("b".to_string(), None, None), &[])
+        .expect("rowless");
+    let mut expected = vec![None; 7];
+    expected[1] = Some("c-advisorModel".to_string());
+    assert_eq!(model_values(&live_settings_value()), expected);
+    let record: serde_json::Value = read_json_file(&saved_base_env_record()).expect("record");
+    assert_eq!(record["marker"], "b", "the apply records the marker it saw");
+}
+
+/// The stamp a first apply lands over no live file names no account when none
+/// is active: `marker` is present and null, and `active` stays absent.
+#[test]
+fn a_stamp_with_no_active_account_names_no_marker() {
+    let _home = HomeSandbox::new();
+    save_profile(&Profile::new("a".to_string(), None, None)).expect("save a roster profile");
+    apply_profile_to_claude_settings(&Profile::new("plain".to_string(), None, None), &[])
+        .expect("rowless apply over no live file");
+    let record: serde_json::Value = read_json_file(&saved_base_env_record()).expect("record");
+    assert!(record.get("marker").is_some(), "the field is written");
+    assert_eq!(
+        record["marker"],
+        serde_json::Value::Null,
+        "no active account"
+    );
+    assert_eq!(record.get("active"), None, "no account recorded");
+}
+
 /// The swap's one-key rewrite stats the settings file before it reads it —
 /// `write_copy_and_record`'s caller contract, and the order that keeps a
 /// Claude Code write landing between the two from pairing the older bytes
@@ -9359,10 +9752,10 @@ fn an_unparseable_saved_record_refuses_the_uncover_without_quoting_it() {
 /// file fails either way; which error text arrives depends on the order, so
 /// the pin reads it: the stat must come first.
 #[test]
-fn set_settings_env_key_stats_before_it_reads() {
+fn set_settings_effort_stats_before_it_reads() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let missing = tmp.path().join("no-such-settings.json");
-    let err = set_settings_env_key(&missing, None, "CLAUDE_CODE_EFFORT_LEVEL", "max")
+    let err = set_settings_effort(&missing, None, "CLAUDE_CODE_EFFORT_LEVEL", "max", None)
         .expect_err("a missing settings file fails the write");
     assert!(
         format!("{err:#}").contains("failed to stat"),
@@ -9997,4 +10390,411 @@ fn global_switch_stamps_a_store_whose_mtime_already_differs() {
         on_b,
         "a relink onto the same store is not a swap"
     );
+}
+
+// ---- [model_picker] -> settings.json `modelPicker` ----
+
+fn picker_row(model: &str) -> crate::profile::ModelPickerOption {
+    crate::profile::ModelPickerOption {
+        model: model.to_string(),
+        label: None,
+        description: None,
+        behaves_as: None,
+    }
+}
+
+fn picker_profile(
+    replace_built_in: Option<bool>,
+    options: Vec<crate::profile::ModelPickerOption>,
+) -> Profile {
+    let mut profile = Profile::new("p".to_string(), None, None);
+    profile.model_picker = Some(crate::profile::ModelPicker {
+        replace_built_in,
+        options,
+    });
+    profile
+}
+
+/// Settings JSON built from `profile` over an optional base file body.
+fn picker_settings(base_body: Option<&str>, profile: &Profile) -> serde_json::Value {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base = tmp.path().join("settings.json");
+    if let Some(body) = base_body {
+        fs::write(&base, body).expect("write base");
+    }
+    let json = build_claude_settings_json(Some(&base), profile, &[]).expect("build settings");
+    serde_json::from_str(&json).expect("parse settings")
+}
+
+// A two-row picker lands as camelCase `modelPicker`, with no null keys.
+#[test]
+fn a_model_picker_lands_as_camel_case() {
+    let profile = picker_profile(
+        Some(true),
+        vec![
+            crate::profile::ModelPickerOption {
+                label: Some("Kimi K3.1 Pro".to_string()),
+                ..picker_row("kimi-k3.1-pro-uncensored")
+            },
+            crate::profile::ModelPickerOption {
+                description: Some("fast".to_string()),
+                behaves_as: Some("claude-opus-4-8".to_string()),
+                ..picker_row("glm-5.3-uncensored")
+            },
+        ],
+    );
+    let v = picker_settings(None, &profile);
+    assert_eq!(
+        v["modelPicker"],
+        serde_json::json!({
+            "replaceBuiltInOptions": true,
+            "options": [
+                {"model": "kimi-k3.1-pro-uncensored", "label": "Kimi K3.1 Pro"},
+                {"model": "glm-5.3-uncensored", "description": "fast", "behavesAs": "claude-opus-4-8"}
+            ]
+        })
+    );
+}
+
+// Account B's picker replaces account A's base `modelPicker` wholesale.
+#[test]
+fn a_profile_picker_replaces_the_base_picker() {
+    let base = r#"{"modelPicker": {"replaceBuiltInOptions": true, "options": [{"model": "a-model", "label": "A"}]}}"#;
+    let profile = picker_profile(Some(false), vec![picker_row("b-model")]);
+    let v = picker_settings(Some(base), &profile);
+    assert_eq!(
+        v["modelPicker"],
+        serde_json::json!({
+            "replaceBuiltInOptions": false,
+            "options": [{"model": "b-model"}]
+        })
+    );
+}
+
+fn write_live_settings(settings: &serde_json::Value) {
+    let path = claude_settings_path().expect("settings path");
+    fs::create_dir_all(path.parent().expect("settings dir")).expect("create ~/.claude");
+    fs::write(&path, serde_json::to_string(settings).expect("ser")).expect("write settings");
+}
+
+fn read_live_settings() -> serde_json::Value {
+    let path = claude_settings_path().expect("settings path");
+    serde_json::from_str(&fs::read_to_string(path).expect("read settings")).expect("parse settings")
+}
+
+/// `~/.clauth/base-env.json` as JSON.
+fn base_env_record() -> serde_json::Value {
+    let path = saved_base_env_path().expect("record path");
+    serde_json::from_str(&fs::read_to_string(path).expect("read record")).expect("parse record")
+}
+
+// A `modelPicker` set by hand in `~/.claude/settings.json` stays through the
+// live apply of an account without a picker, and so do the other keys.
+#[test]
+fn a_hand_set_model_picker_survives_an_apply_without_a_picker() {
+    let _home = crate::testutil::HomeSandbox::new();
+    let hand_set = serde_json::json!({"options": [{"model": "x"}]});
+    write_live_settings(&serde_json::json!({
+        "modelPicker": hand_set,
+        "theme": "dark",
+        "hooks": {"Stop": []}
+    }));
+    let profile = Profile::new("p".to_string(), None, None);
+    assert!(profile.model_picker.is_none());
+    apply_profile_to_claude_settings(&profile, &[]).expect("apply");
+    let v = read_live_settings();
+    assert_eq!(v["modelPicker"], hand_set, "the hand-set picker stays: {v}");
+    assert_eq!(v["theme"], "dark");
+    assert_eq!(v["hooks"], serde_json::json!({"Stop": []}));
+}
+
+// A `clauth start` copy is clauth's own file: a picker-less member's copy holds
+// no `modelPicker` whatever the base holds, and a picker with no live row
+// counts as none.
+#[test]
+fn a_runtime_copy_of_a_picker_less_member_holds_no_model_picker() {
+    let base = r#"{"modelPicker": {"options": [{"model": "x"}]}, "theme": "dark"}"#;
+    for (case, profile) in [
+        ("no table", Profile::new("p".to_string(), None, None)),
+        (
+            "all blank rows",
+            picker_profile(Some(true), vec![picker_row(""), picker_row("  ")]),
+        ),
+        ("options = []", picker_profile(Some(true), Vec::new())),
+    ] {
+        let v = picker_settings(Some(base), &profile);
+        assert!(
+            v.get("modelPicker").is_none(),
+            "{case}: the copy holds no modelPicker: {v}"
+        );
+        assert_eq!(v["theme"], "dark", "{case}: other keys stay");
+        let without_base = picker_settings(None, &profile);
+        assert!(
+            without_base.get("modelPicker").is_none(),
+            "{case}: no modelPicker written: {without_base}"
+        );
+    }
+}
+
+// Blank rows are dropped, `model` is trimmed, and `label` is emitted as written.
+#[test]
+fn blank_picker_rows_are_dropped_and_models_trimmed() {
+    let profile = picker_profile(
+        None,
+        vec![
+            picker_row(""),
+            picker_row("   "),
+            crate::profile::ModelPickerOption {
+                label: Some(" GLM ".to_string()),
+                ..picker_row("  glm-5.3  ")
+            },
+        ],
+    );
+    let v = picker_settings(None, &profile);
+    assert_eq!(
+        v["modelPicker"]["options"],
+        serde_json::json!([{"model": "glm-5.3", "label": " GLM "}])
+    );
+}
+
+// An all-blank picker and an empty `options` each count as no picker on the
+// live apply: a hand-set `modelPicker` stays.
+#[test]
+fn a_picker_without_live_rows_keeps_a_hand_set_model_picker() {
+    let _home = crate::testutil::HomeSandbox::new();
+    let hand_set = serde_json::json!({"options": [{"model": "x"}]});
+    for (case, profile) in [
+        (
+            "all blank rows",
+            picker_profile(Some(true), vec![picker_row(""), picker_row("  ")]),
+        ),
+        ("options = []", picker_profile(Some(true), Vec::new())),
+    ] {
+        write_live_settings(&serde_json::json!({"modelPicker": hand_set, "theme": "dark"}));
+        apply_profile_to_claude_settings(&profile, &[]).expect("apply");
+        let v = read_live_settings();
+        assert_eq!(
+            v["modelPicker"], hand_set,
+            "{case}: the hand-set picker stays"
+        );
+        assert_eq!(v["theme"], "dark", "{case}: other keys stay");
+    }
+}
+
+// The picker clauth wrote still reads as its own after the live file is
+// rewritten with every object's keys in another order.
+#[test]
+fn clauths_own_picker_reads_as_its_own_after_a_key_reorder() {
+    let written = serde_json::json!({
+        "replaceBuiltInOptions": true,
+        "options": [{"model": "m", "label": "M"}]
+    });
+    let reordered: serde_json::Value = serde_json::from_str(
+        r#"{"options": [{"label": "M", "model": "m"}], "replaceBuiltInOptions": true}"#,
+    )
+    .expect("parse");
+    assert_eq!(
+        wrote_digest(&written),
+        wrote_digest(&reordered),
+        "the digest is key-order free"
+    );
+
+    let _home = crate::testutil::HomeSandbox::new();
+    let profile = picker_profile(
+        Some(true),
+        vec![crate::profile::ModelPickerOption {
+            label: Some("M".to_string()),
+            ..picker_row("m")
+        }],
+    );
+    apply_profile_to_claude_settings(&profile, &[]).expect("apply the picker");
+    let mut live = read_live_settings();
+    assert_eq!(live["modelPicker"], written, "control: the picker landed");
+    live["modelPicker"] = reordered;
+    let path = claude_settings_path().expect("settings path");
+    fs::write(&path, serde_json::to_string(&live).expect("ser")).expect("reorder");
+    assert!(
+        fs::read_to_string(&path)
+            .expect("read")
+            .contains(r#""modelPicker":{"options":[{"label":"M","model":"m"}]"#),
+        "control: the live file holds the reordered keys"
+    );
+    apply_profile_to_claude_settings(&Profile::new("q".to_string(), None, None), &[])
+        .expect("apply without a picker");
+    assert!(
+        read_live_settings().get("modelPicker").is_none(),
+        "clauth's own picker leaves"
+    );
+}
+
+const PICKER_A_DIGEST: &str = "fc4a195c054f92a3fb48975748f02a89aeb31cd28c842d560ca9922a6cbfd48f";
+const PICKER_C_DIGEST: &str = "ca0ffbd8f01699c286deda61bbf31368aaa9f9cfdac5df30b6c3529b48d242a8";
+
+// The record names the picker clauth is about to write before the live write:
+// a failed write leaves the value still live clauth's, and one that lands
+// lands the entry alone.
+#[test]
+fn the_record_names_the_model_picker_before_the_live_write() {
+    let home = crate::testutil::HomeSandbox::new();
+    let a = picker_profile(None, vec![picker_row("a-model")]);
+    let c = picker_profile(None, vec![picker_row("c-model")]);
+    let none = Profile::new("b".to_string(), None, None);
+    apply_profile_to_claude_settings(&a, &[]).expect("apply a");
+    assert_eq!(
+        base_env_record()["top"]["modelPicker"],
+        serde_json::json!({"wrote": PICKER_A_DIGEST})
+    );
+
+    let fault = FailLiveSettingsWrite::new(&home);
+    let failed = apply_profile_to_claude_settings(&c, &[]);
+    drop(fault);
+    assert!(failed.is_err(), "control: the live write failed");
+    assert_eq!(
+        read_live_settings()["modelPicker"],
+        serde_json::json!({"options": [{"model": "a-model"}]}),
+        "a's picker is still live"
+    );
+    assert_eq!(
+        base_env_record()["top"]["modelPicker"],
+        serde_json::json!({"wrote": PICKER_C_DIGEST, "pending": PICKER_A_DIGEST})
+    );
+    apply_profile_to_claude_settings(&none, &[]).expect("apply without a picker");
+    assert!(
+        read_live_settings().get("modelPicker").is_none(),
+        "a's picker is still clauth's, so it leaves"
+    );
+    assert!(
+        base_env_record().get("top").is_none(),
+        "the entry retires with the value"
+    );
+
+    apply_profile_to_claude_settings(&a, &[]).expect("apply a");
+    apply_profile_to_claude_settings(&c, &[]).expect("apply c");
+    assert_eq!(
+        base_env_record()["top"]["modelPicker"],
+        serde_json::json!({"wrote": PICKER_C_DIGEST}),
+        "a landed takeover keeps no pending digest"
+    );
+    apply_profile_to_claude_settings(&none, &[]).expect("apply without a picker");
+    assert!(read_live_settings().get("modelPicker").is_none());
+}
+
+// A hand-set picker an account's picker replaces rides the record as the
+// entry's `base`, raw, through a failed live write too, and comes back on the
+// apply of an account without a picker.
+#[test]
+fn a_hand_set_model_picker_rides_the_record_as_its_base() {
+    let home = crate::testutil::HomeSandbox::new();
+    let mine = serde_json::json!({"options": [{"model": "mine"}]});
+    write_live_settings(&serde_json::json!({"modelPicker": mine}));
+    let a = picker_profile(None, vec![picker_row("a-model")]);
+    let c = picker_profile(None, vec![picker_row("c-model")]);
+    let none = Profile::new("b".to_string(), None, None);
+    apply_profile_to_claude_settings(&a, &[]).expect("apply a");
+    assert_eq!(
+        base_env_record()["top"]["modelPicker"],
+        serde_json::json!({"base": mine, "wrote": PICKER_A_DIGEST})
+    );
+
+    let fault = FailLiveSettingsWrite::new(&home);
+    let failed = apply_profile_to_claude_settings(&c, &[]);
+    drop(fault);
+    assert!(failed.is_err(), "control: the live write failed");
+    assert_eq!(
+        base_env_record()["top"]["modelPicker"],
+        serde_json::json!({"base": mine, "wrote": PICKER_C_DIGEST, "pending": PICKER_A_DIGEST})
+    );
+    apply_profile_to_claude_settings(&none, &[]).expect("apply without a picker");
+    assert_eq!(
+        read_live_settings()["modelPicker"],
+        mine,
+        "the hand-set picker comes back"
+    );
+    assert!(
+        base_env_record().get("top").is_none(),
+        "the entry retires with the value"
+    );
+}
+
+// A record written before top-level entries existed loads and writes back
+// byte for byte; one holding an entry loads and keeps it.
+#[test]
+fn a_record_keeps_its_shape_with_and_without_top_level_entries() {
+    let _home = crate::testutil::HomeSandbox::new();
+    let path = saved_base_env_path().expect("record path");
+    fs::create_dir_all(path.parent().expect("record dir")).expect("create ~/.clauth");
+    let wrote = "0".repeat(64);
+    let env_only = format!(
+        "{{\n  \"v\": 1,\n  \"active\": \"a\",\n  \"keys\": {{\n    \"ENDPOINT\": {{\n      \"base\": \"user\",\n      \"wrote\": \"{wrote}\"\n    }}\n  }}\n}}"
+    );
+    let with_top = format!(
+        "{{\n  \"v\": 1,\n  \"active\": \"a\",\n  \"keys\": {{}},\n  \"top\": {{\n    \"modelPicker\": {{\n      \"wrote\": \"{wrote}\"\n    }}\n  }}\n}}"
+    );
+    for (case, body) in [("env only", env_only), ("a top-level entry", with_top)] {
+        fs::write(&path, &body).expect("write record");
+        let saved = read_saved_base_env()
+            .unwrap_or_else(|e| panic!("{case}: the record loads: {e:#}"))
+            .expect("present");
+        write_saved_base_env(&saved).expect("write back");
+        assert_eq!(
+            fs::read_to_string(&path).expect("read"),
+            body,
+            "{case}: byte for byte"
+        );
+    }
+}
+
+// `replace_built_in` unset writes no `replaceBuiltInOptions` key.
+#[test]
+fn an_unset_replace_built_in_writes_no_key() {
+    let profile = picker_profile(None, vec![picker_row("glm-5.3")]);
+    let v = picker_settings(None, &profile);
+    let picker = v["modelPicker"].as_object().expect("modelPicker object");
+    assert!(
+        !picker.contains_key("replaceBuiltInOptions"),
+        "no replaceBuiltInOptions key: {picker:?}"
+    );
+    assert_eq!(
+        v["modelPicker"]["options"],
+        serde_json::json!([{"model": "glm-5.3"}])
+    );
+}
+
+// A profile whose only setting is a live picker creates settings.json.
+#[test]
+fn a_live_picker_alone_writes_settings() {
+    let _home = crate::testutil::HomeSandbox::new();
+    let path = claude_settings_path().expect("settings path");
+    assert!(!path.exists(), "sandbox starts without settings.json");
+
+    let profile = picker_profile(None, vec![picker_row("glm-5.3-uncensored")]);
+    apply_profile_to_claude_settings(&profile, &[]).expect("apply");
+
+    let v: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("settings written"))
+            .expect("parse settings");
+    assert_eq!(
+        v["modelPicker"]["options"][0]["model"],
+        "glm-5.3-uncensored"
+    );
+}
+
+// An all-blank picker alone creates no settings.json. The live-row control at
+// the end proves the gate reads the picker at all (without it the blank case
+// passes vacuously before the gate counts pickers).
+#[test]
+fn a_blank_picker_alone_writes_no_settings() {
+    let _home = crate::testutil::HomeSandbox::new();
+    let path = claude_settings_path().expect("settings path");
+
+    let blank = picker_profile(None, vec![picker_row("")]);
+    apply_profile_to_claude_settings(&blank, &[]).expect("apply blank");
+    assert!(
+        !path.exists(),
+        "an all-blank picker counts as unset: no settings.json"
+    );
+
+    let live = picker_profile(None, vec![picker_row("glm-5.3-uncensored")]);
+    apply_profile_to_claude_settings(&live, &[]).expect("apply live");
+    assert!(path.exists(), "a live picker does create settings.json");
 }

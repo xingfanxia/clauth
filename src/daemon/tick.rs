@@ -273,6 +273,26 @@ impl super::Daemon {
             .map(|c| c.state.sync_mcp_logins)
             .unwrap_or(true);
         crate::runtime::sync_mcp_logins_detached(sync_mcp);
+        timer.enter(Step::HerdrDetect);
+        // The `held question dot` watcher: on its cadence, rebuild clauth's
+        // herdr override when herdr's cached remote manifest moved, or undo
+        // what the toggle's off left. Off with nothing to undo, it reads only
+        // clauth's own record; a due pass runs detached.
+        #[cfg(not(windows))]
+        {
+            if self
+                .herdr_detect_ticks
+                .is_multiple_of(super::HERDR_DETECT_EVERY_TICKS)
+            {
+                // A poisoned config mutex falls back to the knob's default: off.
+                let on = self
+                    .config
+                    .lock()
+                    .is_ok_and(|c| c.state.herdr.held_question_dot);
+                crate::herdr_detect::watch_detached(on);
+            }
+            self.herdr_detect_ticks = self.herdr_detect_ticks.wrapping_add(1);
+        }
         if let Some(line) = timer.finish() {
             logline!("{line}");
         }
@@ -1162,8 +1182,7 @@ impl super::Daemon {
         let entries: VecDeque<PendingSwitchEntry> = self
             .pending_switch
             .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default();
+            .map_or_default(|mut g| std::mem::take(&mut *g));
         if entries.is_empty() {
             return;
         }
@@ -1363,7 +1382,7 @@ impl super::Daemon {
             .config
             .lock()
             .ok()
-            .and_then(|c| c.state.active_profile.as_ref().cloned());
+            .and_then(|c| Option::clone(&c.state.active_profile));
         let mut discard_diverged = false;
         if let Some(active) = &outgoing
             && active != &winner.target
@@ -1468,13 +1487,12 @@ impl super::Daemon {
         // flock — the order `lockorder` asserts), held across the switch, and
         // dropped before the republish below so its disk sweep runs under no
         // config guard.
-        let broken_snapshot: HashMap<String, u64> = self
-            .third_party_broken
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
+        let broken_snapshot: HashMap<String, u64> =
+            self.third_party_broken.lock().map_or_default(|m| m.clone());
+        // The account the switch moves off, for its log line.
+        let mut switched_from = None;
         let result = {
-            #[allow(
+            #[expect(
                 clippy::expect_used,
                 reason = "config mutex poisoning is unrecoverable"
             )]
@@ -1497,8 +1515,7 @@ impl super::Daemon {
                     winner
                         .key_rejected_cause
                         .as_ref()
-                        .map(|(active, _)| active.as_str())
-                        .unwrap_or("")
+                        .map_or("", |(active, _)| active.as_str())
                 );
                 return;
             }
@@ -1508,6 +1525,7 @@ impl super::Daemon {
             // log names the two apart without threading the cause through the
             // switch action.
             let returning = cfg.is_home_today(&target, &key_rejected);
+            let chain_weekly = cfg.state.weekly_switch_threshold_pct();
             // A delete landing between the early drop above and this hold is
             // caught by `switch_profile`'s own fresh membership gate
             // (`ensure_switch_target_ok`), which runs inside this same flock.
@@ -1517,7 +1535,7 @@ impl super::Daemon {
                 // discard only what is still genuinely unsaved.
                 let discard =
                     discard_diverged && outgoing.as_ref().is_some_and(active_diverged_unsaved);
-                let changed = if let Some(active) = outgoing.as_ref().filter(|_| discard) {
+                let outcome = if let Some(active) = outgoing.as_ref().filter(|_| discard) {
                     let dest = crate::claude::archive_live_credentials(active)?;
                     logline!(
                         "clauth daemon: archived '{active}'s unsaved live login to {} - a \
@@ -1534,7 +1552,15 @@ impl super::Daemon {
                     // The AUTH-1 gate ran above (`ensure_installable_from_main_loop`).
                     switch_profile_locked_gated(&mut cfg, &target, true)?
                 };
-                Ok((returning, changed))
+                // The account left is the one `profiles.toml` named under the
+                // switch's own hold, never this process's copy read before it:
+                // a peer switch can land between the two, and a profile it
+                // renamed or added since the last reload is on disk alone.
+                if outcome.left.as_ref() != Some(&target) {
+                    let cached = outcome.left.as_ref().and_then(|f| cfg.find(f)).cloned();
+                    switched_from = Some((outcome.left, cached, chain_weekly));
+                }
+                Ok((returning, outcome.changed))
             })
         };
         match result {
@@ -1559,10 +1585,21 @@ impl super::Daemon {
                     trigger: origin_trigger(winner.origin),
                 });
                 self.switch_backoff.remove(&winner.harness);
-                if returning {
-                    logline!("clauth daemon: returned to preferred account '{target}'");
-                } else {
-                    logline!("clauth daemon: switched to '{target}'");
+                match switched_from {
+                    Some((left, cached, chain_weekly)) => {
+                        let line = self.auto_switch_log_line(
+                            left.as_ref(),
+                            cached,
+                            &target,
+                            returning,
+                            chain_weekly,
+                        );
+                        logline!("{line}");
+                    }
+                    None if returning => {
+                        logline!("clauth daemon: returned to preferred account '{target}'");
+                    }
+                    None => logline!("clauth daemon: switched to '{target}'"),
                 }
                 // The `cfg` guard is dropped at the block's end above, so this
                 // republish holds no config lock. A no-op switch (target already
@@ -1668,6 +1705,64 @@ impl super::Daemon {
         self.requeue_quiet(entry);
     }
 
+    /// The log line of an auto-switch from `left` onto `target`
+    /// ([`crate::fallback::auto_switch_log_line`]) with `left`'s last reading.
+    /// `left` is the name the switch's own hold reported and `cached` the copy
+    /// it held for it; the name rides the line whatever a profile lookup can
+    /// load. Called with no config guard held: the usage stores rank below it.
+    fn auto_switch_log_line(
+        &self,
+        left: Option<&ProfileName>,
+        cached: Option<crate::profile::Profile>,
+        target: &ProfileName,
+        returning: bool,
+        chain_weekly: f64,
+    ) -> String {
+        let account = left.and_then(|name| self.left_account(name, cached));
+        crate::fallback::auto_switch_log_line(
+            "clauth daemon",
+            left.map(ProfileName::as_str),
+            target.as_str(),
+            returning,
+            account.as_ref(),
+            chain_weekly,
+        )
+    }
+
+    /// The log line of a wrap-off ([`crate::fallback::switch_off_log_line`])
+    /// with the account it left and that account's last reading. Called with no
+    /// config guard held: the usage stores rank below it.
+    fn switch_off_log_line(
+        &self,
+        left: Option<&ProfileName>,
+        cached: Option<crate::profile::Profile>,
+        chain_weekly: f64,
+    ) -> String {
+        let account = left.and_then(|name| self.left_account(name, cached));
+        crate::fallback::switch_off_log_line(
+            "clauth daemon",
+            left.map(ProfileName::as_str),
+            account.as_ref(),
+            chain_weekly,
+        )
+    }
+
+    /// The account behind a chain-move log line: `name`'s profile from `cached`,
+    /// else from disk, with the last reading held against it. `None` when
+    /// neither loads — the line names the account and reads no figure.
+    fn left_account(
+        &self,
+        name: &ProfileName,
+        cached: Option<crate::profile::Profile>,
+    ) -> Option<crate::fallback::LeftAccount> {
+        crate::fallback::left_account(
+            name,
+            cached,
+            &self.usage_store,
+            &self.third_party_usage_store,
+        )
+    }
+
     /// [`Self::fail_switch`] for a wait that is no failure (a bare-item
     /// lookup still running): the same backoff and retry window, logging
     /// nothing and keeping the last reason a failure gave.
@@ -1724,8 +1819,7 @@ impl super::Daemon {
         let off = self
             .pending_switch_off
             .lock()
-            .map(|mut g| std::mem::replace(&mut *g, false))
-            .unwrap_or(false);
+            .is_ok_and(|mut g| std::mem::replace(&mut *g, false));
         if !off {
             return;
         }
@@ -1739,7 +1833,7 @@ impl super::Daemon {
             .config
             .lock()
             .ok()
-            .and_then(|c| c.state.active_profile.as_ref().cloned());
+            .and_then(|c| Option::clone(&c.state.active_profile));
         let Some(active) = active else {
             return; // already off
         };
@@ -1773,18 +1867,23 @@ impl super::Daemon {
         // taken first, held across the locked switch-off, and dropped before
         // the gated republish below.
         let result = {
-            #[allow(
+            #[expect(
                 clippy::expect_used,
                 reason = "config mutex poisoning is unrecoverable"
             )]
             let mut cfg = self.config.lock().expect("config poisoned");
-            crate::lock::with_state_lock(|_held| {
-                let changed = switch_off_locked(&mut cfg)?;
-                Ok(changed)
+            // The account left comes back from the switch-off's own hold, never
+            // this process's copy read before it: a peer switch can land between
+            // the two, and a profile it renamed or added since the last reload is
+            // on disk alone.
+            switch_off_locked(&mut cfg).map(|left| {
+                let cached = left.as_ref().and_then(|a| cfg.find(a)).cloned();
+                (left, cached, cfg.state.weekly_switch_threshold_pct())
             })
         };
         match result {
-            Ok(changed) => {
+            Ok((left, cached, chain_weekly)) => {
+                let changed = left.is_some();
                 if changed {
                     crate::claude_json::strip_home_oauth_account();
                 }
@@ -1799,7 +1898,8 @@ impl super::Daemon {
                     at_ms: now_ms(),
                     trigger: "wrap_off",
                 });
-                logline!("clauth daemon: switched off: all accounts spent");
+                let line = self.switch_off_log_line(left.as_ref(), cached, chain_weekly);
+                logline!("{line}");
                 if changed {
                     crate::daemon::publish_status(&self.config);
                 }

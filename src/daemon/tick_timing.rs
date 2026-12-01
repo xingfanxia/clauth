@@ -44,10 +44,11 @@ pub(super) enum Step {
     PluginHeal,
     HerdrHeal,
     McpSync,
+    HerdrDetect,
 }
 
 impl Step {
-    const ALL: [Step; 18] = [
+    const ALL: [Step; 19] = [
         Step::Idle,
         Step::Reload,
         Step::DeadLogins,
@@ -66,6 +67,7 @@ impl Step {
         Step::PluginHeal,
         Step::HerdrHeal,
         Step::McpSync,
+        Step::HerdrDetect,
     ];
 
     pub(super) fn name(self) -> &'static str {
@@ -88,6 +90,7 @@ impl Step {
             Step::PluginHeal => "plugin_heal",
             Step::HerdrHeal => "herdr_heal",
             Step::McpSync => "mcp_sync",
+            Step::HerdrDetect => "herdr_detect",
         }
     }
 
