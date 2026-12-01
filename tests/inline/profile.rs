@@ -6970,7 +6970,7 @@ fn a_synced_dated_write_still_lands_its_mtime() {
 }
 
 /// The unsynced writer stays on the files a tick rewrites and the next tick
-/// rebuilds (`status.json`, `tps_cache.json`). A new call anywhere else, a
+/// rebuilds (`status.json`, `tps_cache.json`, and on this fork `tokens.json`). A new call anywhere else, a
 /// credential store above all, has to change this list, and so has to say why
 /// that file may come back empty after a power loss. The scan reads call sites
 /// by name: an alias or a function pointer to the writer is invisible to it.
@@ -7099,6 +7099,8 @@ fn doc_comment_above(text: &str, anchor: &str) -> String {
 /// rebuilds. Ordered by module, as the scan sorts them.
 const UNSYNCED_WRITERS: &[(&str, usize, &str)] = &[
     ("daemon/mod.rs", 2, "status.json"),
+    // Fork: the per-tick menu-bar token feed.
+    ("daemon/tokens_snapshot.rs", 1, "tokens.json"),
     ("usage/scheduler.rs", 1, "tps_cache.json"),
 ];
 

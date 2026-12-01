@@ -20849,6 +20849,8 @@ actions.rs::switch_off_locked::set_active 2
 actions.rs::switch_profile_cli::mirror_active_on_disk 2
 actions.rs::switch_profile_discard_gated::force_link_profile_credentials 1
 actions.rs::switch_profile_discard_gated::mirror_active_on_disk 1
+actions.rs::switch_profile_discard_locked::force_link_profile_credentials 1
+actions.rs::switch_profile_discard_locked::mirror_active_on_disk 1
 actions.rs::switch_profile_locked_with::force_install_credentials 1
 actions.rs::switch_profile_locked_with::install_credentials 1
 actions.rs::switch_profile_locked_with::mirror_active_on_disk 1
@@ -20861,6 +20863,7 @@ claude.rs::adopt_first_login::force_link_profile_credentials 1
 claude.rs::clear_claude_credentials::keychain_sign_out 1
 claude.rs::force_link_profile_credentials::keychain_mirror_source 1
 claude.rs::force_link_profile_credentials::publish_credential_link 1
+claude.rs::force_link_profile_credentials_if::force_link_profile_credentials 1
 claude.rs::keychain_mirror_source::keychain_install 1
 claude.rs::keychain_mirror_source::keychain_sign_out 1
 claude.rs::keychain_mirror_source_for_config_dir::keychain_install_for_config_dir 1
@@ -20869,12 +20872,14 @@ claude.rs::link_profile_credentials::publish_credential_link 1
 claude.rs::restore_bare_item::keychain_mirror_source 1
 claude.rs::restore_bare_item::keychain_sign_out 1
 daemon/mod.rs::boot::link_profile_credentials 1
+daemon/tick.rs::follow_live_login_inner::set_active 1
 harness.rs::force_install_credentials::force_link_profile_credentials 1
 harness.rs::force_install_credentials::install_credentials 1
 harness.rs::install_credentials::link_profile_credentials 1
 main.rs::clear_after_persist::force_link_profile_credentials 1
 main.rs::cmd_rolling_token::force_link_profile_credentials 1
 main.rs::cmd_static_token::force_link_profile_credentials 1
+migrate_codex_split.rs::run::set_active 1
 oauth.rs::land_pair_with::keychain_mirror_rotation 2
 oauth.rs::restamp_rolling_token::keychain_mirror_rotation 1
 oauth.rs::try_adopt_live_rotation::force_link_profile_credentials 1
@@ -27273,5 +27278,95 @@ fn a_levels_only_apply_refuses_a_record_it_cannot_read() {
         live_settings()["modelSettings"]["opus"]["effortLevel"],
         serde_json::json!("high"),
         "control: the level lands once the record is readable"
+    );
+}
+
+// ── Fork (UPS-27): the upgrade off the fork's `keep_unset_models` ───────────
+
+/// The operator's hand-set models as the fork's 0.18.2 build kept them with
+/// `keep_unset_models = true`: a `/model` pick, a subagent pin and its force
+/// flag, beside other settings a switch never owns.
+fn seed_operator_settings() {
+    let path = crate::claude::claude_settings_path().expect("settings path");
+    let live = serde_json::json!({
+        "model": "fable",
+        "effortLevel": "xhigh",
+        "modelSettings": {"opus": {"effortLevel": "high"}},
+        "cleanupPeriodDays": 90,
+        "env": {
+            "CLAUDE_CODE_SUBAGENT_MODEL": "claude-opus-5-5",
+            "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
+            "CLAUDE_CODE_EFFORT_LEVEL": "",
+        },
+    });
+    crate::profile::atomic_write(&path, serde_json::to_string(&live).expect("ser"))
+        .expect("seed operator settings");
+}
+
+/// The live machine when this sync deploys: three roster accounts with no
+/// model rows, `ax-cl` active, `profiles.toml` still carrying the retired
+/// `keep_unset_models = true`, and `base-env.json` as the fork build wrote it
+/// (version 1, no key entries, no model entries). From the first switch after
+/// the upgrade on, in both directions and back, upstream's record (#180)
+/// leaves `model`, `CLAUDE_CODE_SUBAGENT_MODEL` and
+/// `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` as the operator set them: clauth never
+/// wrote them, so no switch removes them. The rest of the operator's file
+/// (per-model levels, `effortLevel`, `cleanupPeriodDays`) stays too.
+#[test]
+fn the_fork_upgrade_keeps_the_operators_hand_set_models_across_switches() {
+    let _home = HomeSandbox::new();
+    let names = seed_captured(&["ax-cl", "ax-main", "ax-backup"]);
+    let (cl, main, backup) = (names[0].clone(), names[1].clone(), names[2].clone());
+    // The first capture made `ax-cl` active; the switch onto it settles the
+    // live files, which the fork build's state below then replaces.
+    let mut config = crate::profile::load_config().expect("read");
+    switch_profile_locked(&mut config, &cl).expect("land on ax-cl");
+    assert_eq!(
+        crate::profile::load_app_state()
+            .expect("state")
+            .active_profile
+            .as_ref(),
+        Some(&cl),
+        "control: ax-cl is active"
+    );
+
+    // The fork build's state, written over what the setup switch left.
+    let state_path = crate::profile::clauth_dir()
+        .expect("clauth dir")
+        .join("profiles.toml");
+    let state = std::fs::read_to_string(&state_path).expect("read profiles.toml");
+    std::fs::write(&state_path, format!("keep_unset_models = true\n{state}"))
+        .expect("plant the retired flag");
+    std::fs::write(base_env_path(), r#"{"v":1,"active":"ax-cl","keys":{}}"#)
+        .expect("plant the fork's record");
+    seed_operator_settings();
+    let before = live_settings();
+    let mut config = crate::profile::load_config().expect("reload");
+
+    for (step, to) in [&main, &cl, &backup, &main, &cl].into_iter().enumerate() {
+        assert!(
+            switch_profile_locked(&mut config, to).expect("switch"),
+            "step {step}: the switch onto {to} moved"
+        );
+        let live = live_settings();
+        assert_eq!(live["model"], before["model"], "step {step} ({to}): model");
+        for key in [
+            "CLAUDE_CODE_SUBAGENT_MODEL",
+            "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
+        ] {
+            assert_eq!(
+                live["env"][key], before["env"][key],
+                "step {step} ({to}): {key}"
+            );
+        }
+        for key in ["effortLevel", "modelSettings", "cleanupPeriodDays"] {
+            assert_eq!(live[key], before[key], "step {step} ({to}): {key}");
+        }
+    }
+    assert!(
+        std::fs::read_to_string(&state_path)
+            .expect("read profiles.toml")
+            .contains("keep_unset_models = true\n"),
+        "the retired line rides every switch's save untouched"
     );
 }
