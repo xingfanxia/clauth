@@ -4036,3 +4036,140 @@ promised it), `atomic_write_600_fast` for the per-tick files. Not sent: the
 forced codex refetch ordering. Upstream has no producer that queues a codex
 name (its TUI `r` on a codex row is inert, no daemon writer), so the
 ordering is a bug only with the fork's socket.
+
+## UPS-27 — upstream sync 2026-12-02 (188 commits, mommy `df7abbfa`, fork `bc6cd369`)
+
+Landed: all three of the fork's open PRs in their merged forms. #180 (model
+keys, `5522c6f1` … `ac3aa2d1`): a switch removes or puts back a model key only
+while the live `settings.json` holds the value clauth wrote, judged against
+model entries in `~/.clauth/base-env.json`; the fork's `keep_unset_models` is
+deleted. #187 (`9aa2ba60` … `9c9cabc1`): upstream's durable `publish_temp`
+writers and its own `atomic_write_600_fast`. #188 (`f850d700`): the fork's
+`e75f2faf`, no delta left. Also: an hourly update check in the daemon and every
+TUI (`82cba554`) and a daemon that re-execs onto a binary replaced under it
+(`cf7cb210`), both inert on the fork (below); Claude Code status line usage
+(`clauth statusline [-- <cmd>]`, opt-in by wrapping your own `statusLine`
+command, spooled to `~/.clauth/observed-usage/<profile>.json` for `clauth start`
+runtime trees only, folded into the store while `/usage` is rate limited and
+written back to the usage cache by the lease holder: `ac4bd969`, `baa1564f`,
+`8dda2db8`, `cfce6367`, `6783e4b8`, `569f8a89`); codex sessions sharing the
+operator's MCP logins under `sync_mcp_logins` (default on, `5b45c66d`); the
+remembered `cleanupPeriodDays` passed on every shared launch's `--settings`
+(`2de89438`) and a TUI confirm before a put-back value goes (`4746d371`);
+per-account model picker (`[model_picker]` → `modelPicker`) and per-model
+effort (`[model_effort]` → `modelSettings.<model>.effortLevel`, record
+`.clauth-model-effort.json`); plan end/renewal dates (`plan_ends` /
+`plan_renews` in `config.toml`, the Overview plan chip `fc7b6d45`, status.json
+`profiles[].plan_end`), the walk order's reset capped at plan end (`fd4b12dc`,
+the fourth walk order dropped again); `/events` subagent frames and mod caps
+(`5de529e5`, `8511a2b0`, `--listen` only); herdr held-question dot (off by
+default) and the Rex plugin (`clauth rex install`, explicit); disabled
+accounts off the Overview; auto-switch log lines naming the account left with
+its reading.
+
+Conflicts (16 files); the merge commit body lists each. The ones a future
+sync must know:
+- `src/update.rs`: upstream's `Updater` / `run_hourly` taken; the fork gate
+  stays in `spawn` and moves into `Updater::new`'s `can_self_install`
+  (`should_self_replace`). `fork_build()` is crate-visible now.
+- `src/daemon/mod.rs` (no conflict there, a fork addition):
+  `ReexecWatch::observe` never reports due on a fork build.
+- `src/daemon/tick.rs`: upstream's herdr watcher timed as a new
+  `tick_timing` step `herdr_detect`; the drain keeps the per-harness queue,
+  the RESCUE-2 discard arm and `last_switch`, and logs through upstream's
+  `auto_switch_log_line` / `switch_off_log_line`.
+  `actions::switch_profile_discard_locked` returns `SwitchOutcome` and runs
+  upstream's new `refuse_live_apply_before_credentials`.
+- `src/tui/render/overview.rs`: the email column re-expressed on upstream's
+  `laid_out_columns` / `charge_slot` (`Columns::account`); the draw uses
+  `OverviewWidths::new_with_email`, upstream's `new` is test-only.
+- `tests/inline/tui_render_overview.rs` (129 hunks): upstream's file plus
+  the fork's email tests on `email_widths` / `render_email_row`.
+- `tests/inline/daemon_status_json.rs`: golden lines gain `read_at` and
+  `plan_end` beside every fork key.
+
+Merge `4bc80ab5`; follow-ups `b154c0f4` (fork sites on upstream's two new writer pins: `tokens.json` on the unsynced-writer scan, five fork rows on the credential-link site table; the upgrade test) and `bbbf4720` (clippy 1.100 allow on the email row's eighth argument).
+
+Inventory audit (`git diff 9ca6de2e upstream/mommy` per line):
+- Codex routing / forced poll / kill switch / `codex_daemon` additions /
+  `PROXY_AGENT` / `migrate-codex`: `socket.rs`, `codex_proxy/`,
+  `codex_daemon.rs`, `oauth.rs` untouched upstream. `scheduler.rs` (431
+  lines) adds the observed-usage fold, the cache write-back and held-switch
+  log lines; `codex_usage_tick_flagged`, its `codex_usage_poll` filter and
+  the forced set's position are unchanged. `runtime.rs` (1050 lines) is
+  codex session homes: hook trust carried, inline hooks stripped, MCP login
+  sharing. No new routine `wham` read.
+- Scheduler queue, `entry_runs_here`: unchanged upstream; upstream tests
+  that stage `HashSet` decisions went onto the fork queue via `From`.
+- Daemon surface: `status_json.rs` adds `profiles[].plan_end` and
+  `profiles[].windows[].read_at`, and a profile kept current by status line
+  readings publishes `stale: false`. No key removed or renamed; every fork
+  key still published (golden key diff: +`plan_end{kind,date}`,
+  +`windows[].read_at`, nothing removed). `fallback_config.rs`, `doctor`,
+  `tokens_snapshot.rs` untouched; `tick_timing` names the new step.
+- Claude-side: `profile_cache.rs`, `oauth_login.rs` untouched; `actions.rs`
+  gained `SwitchOutcome::left` and the torn-record refusal; the fork's four
+  `drop_account_anchor` calls and every other fork marker (email anchor,
+  RESCUE-1/2, CAP-3, CLA-SPLIT) are present with the counts they had.
+- `session_feed` arms: upstream added `plan_ends` / `plan_renews` edits
+  beside them, no new alias of its own; the three fork arms stay.
+- Settings 0600: kept in `land_live_settings`; upstream's new writers
+  (retention, model effort, observed usage, herdr) all use
+  `atomic_write_600`.
+- Hard-cap sweep: the same 10 hits, text unchanged; `fallback.rs` changes
+  are log lines and the plan-end cap.
+
+Gates (rustc/clippy 1.100.1 = CI's `stable`, nextest 0.9.151, logs in
+`scratch/logs/ups-27/`): fmt clean; `clippy --locked --all-targets --all-features -D warnings`
+clean, debug and `--release` (the only output is Cargo's manifest note on
+`package.homepage`, upstream's own, which `-D warnings` does not cover). Final
+tree `bbbf4720`: debug leg 13810 run, 13810 passed, 16 skipped; release leg
+13802 run, 13802 passed, 16 skipped. The first release run, on the merge
+commit, had 2 real failures, both upstream pins that now must list the
+fork's own sites (fixed in `b154c0f4`); no load flakes this round.
+CI's toolchain is `rustup toolchain install stable` now (no pinned
+version), which is 1.100.1 today; installed side by side.
+
+Step 7 and the #180 upgrade (debug test build — the shipped binary reads the
+real Keychain, so nothing ran the binary — in a throwaway HOME holding copies
+of `profiles.toml`, `codex-profiles.toml`, 10 `config.toml`, `base-env.json`,
+`settings-retention.json` and `~/.claude/settings.json`, synthetic logins
+for the three roster accounts): a load and a no-op save of every file leave
+`profiles.toml` (still holding `keep_unset_models = true`),
+`codex-profiles.toml` (5 names) and 7 `config.toml` byte-identical; the 3
+roster `config.toml` (ax-cl, ax-main, ax-backup) differ after a moved and
+restored `fallback_threshold` only in `95` → `95.0` (same value, the restore's
+float spelling, as in UPS-25/26); every file reloads. Then five switches
+ax-cl → ax-main → ax-cl → ax-backup → ax-main → ax-cl, the first change
+after the upgrade, with `base-env.json` as the fork build left it
+(`{"v":1,"active":"ax-cl","keys":{}}`): every step kept `model = "fable"`,
+`CLAUDE_CODE_SUBAGENT_MODEL = "claude-opus-5-5"`,
+`CLAUDE_CODE_SUBAGENT_MODEL_FORCE = "1"`, `effortLevel`, `modelSettings`,
+`cleanupPeriodDays`, the same `env` key set and the same top-level key set;
+the record afterwards is version 1 with empty `keys` and an empty `models`
+map. No roster account has model rows (the orphan dir `p`, not on the
+roster, has `[models] fable`). The live value is `fable`, not the
+`claude-fable-5-2` the brief expected. Pinned for good by
+`the_fork_upgrade_keeps_the_operators_hand_set_models_across_switches`.
+
+Open for the deploy: no migration and no deploy-time step. The
+first switch adds an empty `models` map to `base-env.json` (version stays
+1); the `keep_unset_models = true` line in `profiles.toml` stays and is read
+by nothing (delete it by hand whenever). The deployed daemon makes no new
+network call: the hourly update loop never starts (`spawn` returns `None` on
+a fork build) and a binary replaced under the daemon is never probed or
+exec'd (`ReexecWatch::observe`), so the `rm` + `cp` + `kickstart -k` deploy
+behaves as before. New on-disk state appears only on use: `observed-usage/`
+once a status line runs `clauth statusline`, `.clauth-model-effort.json`
+beside a runtime `settings.json` with per-model levels. Behavior changes
+that need no action: `clauth start` / resume / delegate / background spawns
+carry `cleanupPeriodDays` on their `--settings`; a `clauth start` codex
+session shares the operator's codex MCP logins (`sync_mcp_logins`, default
+on: `~/.codex/mcp-oauth-locks` is created when `~/.codex` exists, and a
+first MCP login made in a session is hard-linked back); daemon.log's
+auto-switch lines now name the account left with its reading; slow-tick
+lines can name `herdr_detect`. status.json stays schema 2: `plan_end`
+(null on every live profile, none sets `plan_ends`/`plan_renews`) and
+`windows[].read_at` are added, nothing removed or renamed.
+
+Deploy: (lead fills in)

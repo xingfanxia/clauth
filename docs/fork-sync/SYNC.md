@@ -132,7 +132,12 @@ time and invalidates every hash `.agent/PROGRESS.md` and memory cite.
   `update_profile_config` read-modify-write since UPS-24 — `save_profile` is
   test-only upstream), the `clauth fallback` verb, `clauth doctor`, the
   per-step tick timer (`daemon/tick_timing.rs`, which names upstream's new
-  tick steps too), ccsbar/ccu client contracts.
+  tick steps too: `herdr_detect` since UPS-27), ccsbar/ccu client contracts.
+  Since UPS-27 the drain logs through upstream's `auto_switch_log_line` /
+  `switch_off_log_line` off `SwitchOutcome::left`, and the fork's RESCUE-2
+  discard arm (`actions::switch_profile_discard_locked`) returns that
+  outcome and runs upstream's `refuse_live_apply_before_credentials` like
+  the closure it copies.
 - **Claude-side**: the identity anchor's EMAIL half (`account_email.json`)
   beside upstream's uuid anchor. Since UPS-21 the uuid side is upstream's
   `AnchorAction` model whole (a login install drops the anchor in-hold, a
@@ -154,7 +159,11 @@ time and invalidates every hash `.agent/PROGRESS.md` and memory cite.
   column rides upstream's `OverviewWidths` layout since UPS-24: carved from
   real spare at the laid-out width, charged in the name widening, the chip
   shrink loop and `row_width`, and opened from slack in `filled` past
-  `OVERVIEW_MAX_W` before the bars and gaps share it. Also
+  `OVERVIEW_MAX_W` before the bars and gaps share it. Since UPS-27 the carve
+  lives in upstream's `laid_out_columns` (`Columns::account`, `has_email`)
+  and `charge_slot` charges it; the draw lays out through the fork's
+  `OverviewWidths::new_with_email`, upstream's `new` stays test-only, and
+  `render_overview_row_with` takes the email last. Also
   Claude-side: CAP-3, the browser login's refusal of an account a sibling
   profile already holds (`main.rs` browser snapshot; upstream's
   `capture_owner` covers `clauth capture` only); CAP-1/CAP-2 duplicate-login
@@ -203,28 +212,43 @@ time and invalidates every hash `.agent/PROGRESS.md` and memory cite.
   The fork's `settings_sync::is_codex_profile_dir` keyed on the per-profile
   `harness = "codex"` line `migrate-codex` strips, so it caught nothing;
   upstream skips codex dirs by roster (`CodexState::load_with_position`).
-- **`keep_unset_models`** (`profiles.toml`, hand-edited, default off): the
-  settings builder (`claude.rs` `build_settings`) keeps a model slot the
-  profile leaves unset (`model`, `advisorModel`, the `ANTHROPIC_DEFAULT_*_MODEL`
-  remaps, `CLAUDE_CODE_SUBAGENT_MODEL`) where upstream removes it. Upstream's
-  removal dropped the operator's `/model` default on every auto-switch
-  (2026-11-12: a running session fell from Fable to Opus). The flag is read
-  only when a build would remove a value the base file holds
-  (`keeps_unset_models`), so builds with nothing to lose stay off the state
-  file. Test: `keep_unset_models_leaves_the_settings_files_own_model_slots`.
-  Since UPS-25 `profiles.toml` (and `codex-profiles.toml`, `proxies.toml`)
-  is saved by upstream's in-place writer, which diffs the typed state and
-  edits only keys whose value moved; the fork's `AppState` keys
-  (`keep_unset_models`, `codex_usage_poll`) need no arm of their own there.
-  Test: `the_fork_state_keys_survive_an_in_place_save_and_write_once_when_set`.
-- **Smaller fork deltas** the earlier inventory did not list: durable atomic
-  writes (`profile.rs` `atomic_write` / `atomic_write_600` fsync the temp and
-  the parent dir on upstream's `publish_temp` shape; `atomic_write_600_fast`
-  is the one non-durable writer, for status.json / tokens.json); the 0o600
-  `~/.claude/settings.json` write (TECH-9 #16, `claude.rs`); the compiled-out
-  self-updater (`update.rs` `FORK_BUILD`, read per thread in a test build so
-  upstream's updater tests run); the `last_error` / `last_switch` records and
-  `follow_state` persistence in the daemon.
+- ~~**`keep_unset_models`**~~ — **GONE from the fork delta (UPS-27).** Merged
+  upstream as PR #180 in the maintainer's design (`5522c6f1`, `f0c7a100` and
+  follow-ups through `ac3aa2d1`): a switch removes or puts back a model key
+  only while the live file holds the value clauth wrote, judged against the
+  model entries of `~/.clauth/base-env.json`; a value clauth never wrote (a
+  `/model` pick, a hand-set `CLAUDE_CODE_SUBAGENT_MODEL`) stays. The fork's
+  flag, `keeps_unset_models` and its test are deleted. A live `profiles.toml`
+  still holding `keep_unset_models = true` loads; the line is an unknown key
+  that every in-place save keeps as written and nothing reads. The fork's one
+  remaining `AppState` key, `codex_usage_poll`, rides upstream's in-place
+  writer (UPS-25). Tests:
+  `the_fork_state_keys_survive_an_in_place_save_and_write_once_when_set`,
+  `the_fork_upgrade_keeps_the_operators_hand_set_models_across_switches`.
+- **Smaller fork deltas** the earlier inventory did not list: the 0o600
+  `~/.claude/settings.json` write (TECH-9 #16, `claude.rs`
+  `land_live_settings`); the compiled-out self-updater (`update.rs`
+  `FORK_BUILD`, read per thread in a test build so upstream's updater tests
+  run). Since UPS-27 upstream's updater is an hourly loop in the daemon and
+  every TUI (`82cba554`): the fork gate sits in `spawn` (so
+  `spawn_for_daemon` starts nothing) and in `Updater::new`'s
+  `can_self_install` (`should_self_replace`). Upstream's daemon also re-execs
+  itself onto a binary replaced under it (`cf7cb210`); the fork's
+  `ReexecWatch::observe` never reports due on a fork build, so a deploy's
+  `rm` + `cp` is never probed or exec'd and launchd's restart stays the only
+  one. Tests: `fork_build_*`, `a_fork_daemon_never_starts_the_hourly_update_loop`,
+  `a_fork_build_never_reexecs_on_a_replaced_binary`. Also the `last_error` /
+  `last_switch` records and `follow_state` persistence in the daemon, and
+  `tokens.json` written through upstream's `atomic_write_600_fast` (the
+  per-tick file upstream does not have).
+- ~~**Durable atomic writes**~~ — **GONE from the fork delta (UPS-27).**
+  Merged upstream as PR #187 (`9aa2ba60`, `25f9467c`, plus `ccfb45ac`,
+  `da96b8a7`, `9c9cabc1`): `publish_temp` syncs the temp before the rename
+  and the directory after it, `atomic_write_600_fast` skips both for the
+  per-tick files. The fork's `sync_parent_dir` and writer bodies are deleted.
+- ~~**The whole-id reset listing**~~ — **GONE from the fork delta (UPS-27).**
+  Merged upstream as PR #188 (`f850d700`), identical to the fork's
+  `e75f2faf`.
 - ~~**`clauth use-reset`**~~ — **GONE from the fork delta (UPS-20).** Merged
   upstream as PR #92 and renamed there to `clauth limit-reset`; the fork took
   upstream's module whole. ccsbar's account menu runs `limit-reset`. Since
