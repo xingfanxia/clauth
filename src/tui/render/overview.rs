@@ -1932,6 +1932,10 @@ fn crest_provider(profile: &Profile) -> Option<CrestProvider> {
 /// dash instead.
 const NO_FIVE_HOUR_LIMIT: &str = "no limit";
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "upstream's row context plus the fork's email cell"
+)]
 fn render_overview_row_with(
     app: &App,
     idx: usize,
