@@ -654,7 +654,19 @@ pub(crate) fn relink_at_boot(active: &str) {
     super::relink_active_at_boot(&crate::profile::ProfileName::from(active));
 }
 
-/// The macOS Keychain tests call the three helpers above from a module the
+/// Fork (UPS-28): the RESCUE-1 reclaim of the live slot for `active`, on the
+/// calling thread, its stored login installable and the live file unchanged.
+pub(crate) fn reclaim_live_slot_at(active: &str) {
+    let mut daemon = daemon_for(crate::profile::load_config().expect("config"));
+    daemon.reclaim_live_slot(
+        &crate::profile::ProfileName::from(active),
+        "is dead",
+        &|| true,
+        &|_| crate::oauth::AuthGate::Ready,
+    );
+}
+
+/// The macOS Keychain tests call the four helpers above from a module the
 /// non-macOS test build does not compile, so this reference keeps them live
 /// there instead of an `#[expect(dead_code)]` the flip would leave unfulfilled.
 #[cfg(not(target_os = "macos"))]
@@ -667,6 +679,7 @@ fn the_macos_keychain_helpers_stay_linked() {
         drain_queued_switch as fn(&str) -> Vec<String>,
         drain_queued_switch_off as fn(),
         relink_at_boot as fn(&str),
+        reclaim_live_slot_at as fn(&str),
     );
 }
 

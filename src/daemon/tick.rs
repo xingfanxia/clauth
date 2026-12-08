@@ -919,13 +919,20 @@ impl super::Daemon {
     /// potential HTTP refresh — that the live file still holds exactly what
     /// the caller judged, so a concurrently landed CC login is never
     /// overwritten.
-    fn reclaim_live_slot(
+    pub(super) fn reclaim_live_slot(
         &mut self,
         active: &crate::profile::ProfileName,
         cause: &str,
         still_unchanged: &dyn Fn() -> bool,
         install_gate: &dyn Fn(&crate::profile::ProfileName) -> crate::oauth::AuthGate,
     ) {
+        // The loop's own thread, as in `drain_pending_switch` (upstream
+        // `9f2aa83f`): nobody can answer whether to replace a macOS Keychain
+        // item clauth could not read, so the reclaim keeps the daemon's rule
+        // and writes over it, as it did before that commit. Without the
+        // permit the item sink refuses and the dead live login stays in
+        // front of every session.
+        let _permit = crate::claude::BareItemPlacement::enter(None).replacing_unread();
         let retry_at = crate::usage::now_ms() + FOLLOW_PROBE_RETRY_MS;
         // AUTH-1: never install a dead token — the stored chain must itself
         // be installable before it may take the live slot back.

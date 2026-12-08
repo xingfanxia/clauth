@@ -4173,6 +4173,22 @@ fn the_daemons_switch_drain_writes_over_an_unread_item() {
     );
 }
 
+/// Fork (UPS-28): the daemon's RESCUE-1 reclaim is an unattended writer like
+/// the switch drain, so it keeps the daemon's permit over an item it could not
+/// read: the stored login takes the item back, and the permit ends with it.
+#[test]
+fn the_daemons_live_slot_reclaim_writes_over_an_unread_item() {
+    let route = UnreadRoute::new(36);
+
+    crate::daemon::tests::reclaim_live_slot_at("other");
+
+    assert!(item_holds(&route.keychain, "other"), "the reclaim wrote");
+    assert!(
+        !crate::claude::bare_item_replacing_unread(),
+        "the permit ended"
+    );
+}
+
 /// A queued switch onto the account already active writes no item, so the
 /// drain settles none: every Keychain read can raise a dialog on the Mac's
 /// screen.
