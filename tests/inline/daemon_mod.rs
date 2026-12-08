@@ -3817,6 +3817,162 @@ fn successful_switch_records_last_switch_event() {
     assert_eq!(ls.trigger, "user", "trigger reflects the queue Origin");
 }
 
+/// The 2026-12-03 double switch (UPS-28): the scan on the scheduler thread
+/// re-queues the target while the drain is still landing it (the drain empties
+/// the queue first, the scan's config snapshot still names the old active), so
+/// the next tick drains a second switch onto the account now active. That
+/// no-op must leave the real switch's `last_switch` record alone (ccsbar
+/// notifies off it and reads its `trigger`) and must send no token request,
+/// even when Claude Code has since spent the stored pair through the live slot.
+#[test]
+fn a_second_queued_switch_onto_the_new_active_keeps_last_switch_and_refreshes_nothing() {
+    let home = HomeSandbox::new();
+    let config = persist(
+        vec![
+            profile_with_creds("alpha", "at-alpha"),
+            profile_with_creds("beta", "at-beta"),
+        ],
+        Some("alpha"),
+        90_000,
+    );
+    link_active_clean("alpha");
+    let mut daemon = daemon_for(config);
+    stage_auto(&daemon, "beta");
+    daemon.drain_pending_switch();
+    assert_eq!(active_of(&daemon).as_deref(), Some("beta"));
+    let real = daemon
+        .last_switch
+        .clone()
+        .expect("the real switch recorded");
+    assert_eq!(real.from.as_deref(), Some("alpha"));
+    assert_eq!(real.to.as_deref(), Some("beta"));
+    assert_eq!(real.trigger, "scheduler");
+
+    // The live slot links beta's store, so this is beta's spent pair as both
+    // Claude Code and a gate would read it: on disk, and in the daemon's copy
+    // as the next reload would leave it.
+    let spent = expired_profile_with_creds("beta", "at-beta");
+    save_profile(&spent).expect("spend beta's pair");
+    {
+        let mut cfg = daemon.config.lock().expect("config");
+        let slot = cfg
+            .profiles
+            .iter_mut()
+            .find(|p| p.name.as_str() == "beta")
+            .expect("beta in memory");
+        *slot = spent;
+    }
+    // Zero requests expected: the stub takes one more than a gated drain sends.
+    let (base, server) = crate::testutil::serve_endpoints(2, |_, _| {
+        (
+            400,
+            r#"{"error":"invalid_grant","error_description":"Refresh token not found or invalid"}"#
+                .to_string(),
+        )
+    });
+    let endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
+    let lines = crate::logline::LogLines::new();
+    let capture = lines.capture_here();
+    stage_auto(&daemon, "beta");
+
+    daemon.drain_pending_switch();
+
+    drop(capture);
+    drop(endpoints);
+    assert_eq!(
+        server.join().expect("listener"),
+        Vec::<String>::new(),
+        "the no-op switch sends no token request"
+    );
+    assert!(
+        !crate::profile::load_app_state()
+            .expect("load state")
+            .is_auth_broken(&crate::profile::ProfileName::from("beta")),
+        "the active account is not marked a dead login"
+    );
+    assert_eq!(
+        lines.snapshot(),
+        Vec::<String>::new(),
+        "the no-op logs nothing"
+    );
+    let after = daemon.last_switch.as_ref().expect("still recorded");
+    assert_eq!(after.from.as_deref(), Some("alpha"), "from survives");
+    assert_eq!(after.to.as_deref(), Some("beta"));
+    assert_eq!(after.at_ms, real.at_ms, "the real switch's time survives");
+    assert_eq!(after.trigger, "scheduler");
+    assert!(queued_targets(&daemon).is_empty());
+}
+
+/// A tap on the account already active must not relabel the last real switch
+/// as the operator's: ccsbar would then stay silent about an auto-switch it
+/// had not shown yet.
+#[test]
+fn a_user_tap_on_the_active_row_keeps_the_auto_switch_record() {
+    let _home = HomeSandbox::new();
+    let config = persist(
+        vec![
+            profile_with_creds("alpha", "at-alpha"),
+            profile_with_creds("beta", "at-beta"),
+        ],
+        Some("alpha"),
+        90_000,
+    );
+    link_active_clean("alpha");
+    let mut daemon = daemon_for(config);
+    stage_auto(&daemon, "beta");
+    daemon.drain_pending_switch();
+    let real = daemon
+        .last_switch
+        .clone()
+        .expect("the real switch recorded");
+
+    stage_switch(&daemon, "beta", Origin::User, now_ms() + 120_000);
+    daemon.drain_pending_switch();
+
+    let after = daemon.last_switch.as_ref().expect("still recorded");
+    assert_eq!(after.trigger, "scheduler", "the tap moved nothing");
+    assert_eq!(after.from.as_deref(), Some("alpha"));
+    assert_eq!(after.at_ms, real.at_ms);
+}
+
+/// The codex arm: a switch onto the codex account already active neither
+/// replaces the last real switch's record nor logs a switch.
+#[test]
+fn a_codex_switch_onto_the_active_codex_account_keeps_last_switch() {
+    let _home = HomeSandbox::new();
+    codex_roster_on_disk("cx-a", &["cx-a", "cx-b"]);
+    let config = AppConfig {
+        state: AppState::default(),
+        profiles: vec![],
+    };
+    let mut daemon = daemon_for(config);
+    stage_codex_switch(&daemon, "cx-b", now_ms() + 30_000);
+    daemon.drain_pending_switch();
+    assert_eq!(codex_active_on_disk().as_deref(), Some("cx-b"));
+    let real = daemon
+        .last_switch
+        .clone()
+        .expect("the real codex switch recorded");
+    assert_eq!(real.from.as_deref(), Some("cx-a"));
+
+    let lines = crate::logline::LogLines::new();
+    let capture = lines.capture_here();
+    stage_codex_switch(&daemon, "cx-b", now_ms() + 30_000);
+    daemon.drain_pending_switch();
+    drop(capture);
+
+    assert_eq!(codex_active_on_disk().as_deref(), Some("cx-b"));
+    assert_eq!(
+        lines.snapshot(),
+        Vec::<String>::new(),
+        "the no-op logs nothing"
+    );
+    let after = daemon.last_switch.as_ref().expect("still recorded");
+    assert_eq!(after.from.as_deref(), Some("cx-a"));
+    assert_eq!(after.at_ms, real.at_ms);
+    assert!(queued_targets(&daemon).is_empty());
+}
+
 /// RESCUE-1 test doubles: legs of `follow_live_login_with` a given case must
 /// never reach. Panics beat silent misroutes.
 fn no_refresh(
