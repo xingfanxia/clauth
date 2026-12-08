@@ -3469,6 +3469,43 @@ fn save_follow_state(state: FollowState) {
     }
 }
 
+/// The boot relink of the active account, on the daemon's own thread, which
+/// holds the permit an unattended write takes over an unread item. A refused
+/// settle leaves the relink to its own guard, which keeps an unsaved bare-item
+/// login in place; the leg retries it. Nobody can answer a question here, so
+/// an item the settle cannot place is refused the same way.
+fn relink_active_at_boot(active: &ProfileName) {
+    let _permit =
+        crate::claude::BareItemPlacement::enter_for(None, crate::claude::BareItemWriter::Relink)
+            .replacing_unread();
+    #[cfg(target_os = "macos")]
+    let _placed = {
+        let writer = crate::claude::BareItemWriter::Relink;
+        match crate::claude::settle_bare_keychain_item(writer) {
+            Ok(crate::claude::BareItemSettle::Settled(settled)) => {
+                if let Some(notice) = &settled.notice {
+                    logline!("clauth daemon: {notice}");
+                }
+                Some(crate::claude::BareItemPlacement::enter_for(
+                    settled.placed,
+                    writer,
+                ))
+            }
+            Ok(crate::claude::BareItemSettle::NeedsChoice(unplaced)) => {
+                logline!("clauth daemon: {:#}", unplaced.refusal(writer));
+                None
+            }
+            Err(e) => {
+                logline!("clauth daemon: {e:#}");
+                None
+            }
+        }
+    };
+    if let Err(e) = link_profile_credentials(active) {
+        logline!("clauth daemon: {e:#}; .credentials.json was not relinked to '{active}'");
+    }
+}
+
 impl Daemon {
     fn new(config: AppConfig, status_path: PathBuf) -> Self {
         let follow = load_follow_state();
@@ -3586,33 +3623,7 @@ impl Daemon {
             .as_ref()
             .cloned();
         if let Some(active) = active {
-            // A refused settle leaves the relink to its own guard, which
-            // keeps an unsaved bare-item login in place; the leg retries it.
-            // Nobody can answer a question here, so an item the settle
-            // cannot place is refused the same way.
-            #[cfg(target_os = "macos")]
-            let _placed = {
-                let writer = crate::claude::BareItemWriter::Relink;
-                match crate::claude::settle_bare_keychain_item(writer) {
-                    Ok(crate::claude::BareItemSettle::Settled(settled)) => {
-                        if let Some(notice) = &settled.notice {
-                            logline!("clauth daemon: {notice}");
-                        }
-                        Some(crate::claude::BareItemPlacement::enter(settled.placed))
-                    }
-                    Ok(crate::claude::BareItemSettle::NeedsChoice(unplaced)) => {
-                        logline!("clauth daemon: {:#}", unplaced.refusal(writer));
-                        None
-                    }
-                    Err(e) => {
-                        logline!("clauth daemon: {e:#}");
-                        None
-                    }
-                }
-            };
-            if let Err(e) = link_profile_credentials(&active) {
-                logline!("clauth daemon: {e:#}; .credentials.json was not relinked to '{active}'");
-            }
+            relink_active_at_boot(&active);
         }
 
         let interval = self.refresh_interval.load(Ordering::Relaxed);
@@ -4216,7 +4227,7 @@ mod watchdog_tests;
 
 #[cfg(test)]
 #[path = "../../tests/inline/daemon_mod.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "../../tests/inline/daemon_reexec.rs"]

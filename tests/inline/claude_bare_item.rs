@@ -170,6 +170,75 @@ fn a_writer_leaves_an_item_no_store_saved_and_says_so() {
     assert_eq!(lines.snapshot(), vec![LEFT.to_string()]);
 }
 
+/// Issue #158: a first account's create links its store before the roster
+/// write names it, so a guard that only searches the roster refuses to install
+/// the very login the store holds. Replacing an item with its own login loses
+/// nothing, whatever the roster says.
+#[test]
+fn an_install_replaces_an_item_only_when_its_store_holds_that_login() {
+    let _home = HomeSandbox::new();
+    let store = pair("first-acc", "first-ref", 1000);
+    profile_holding("work", &store, None);
+    assert!(
+        !bare_item_may_be_replaced(&store, None),
+        "no roster names the new profile yet, so the roster search alone refuses"
+    );
+
+    let lines = crate::logline::LogLines::new();
+    let capture = lines.capture_here();
+    assert!(
+        bare_item_may_take_source(&store, &store, None),
+        "the store holds the item's login"
+    );
+    assert!(
+        bare_item_may_take_source(&pair("newer-acc", "first-ref", 2000), &store, None),
+        "a rotating pair matches on its refresh token alone"
+    );
+    drop(capture);
+    assert!(
+        lines.snapshot().is_empty(),
+        "an install that loses nothing raises no line: {:?}",
+        lines.snapshot()
+    );
+
+    let lines = crate::logline::LogLines::new();
+    let capture = lines.capture_here();
+    let replaceable =
+        bare_item_may_take_source(&pair("other-acc", "other-ref", 2000), &store, None);
+    drop(capture);
+    assert!(
+        !replaceable,
+        "a login the store does not hold stays guarded: replacing it would lose it"
+    );
+    assert_eq!(lines.snapshot(), vec![LEFT.to_string()]);
+}
+
+/// The placement a save or replace answer settled still passes when the store
+/// holds another login, which is what a prompt's `replace` asks for.
+#[test]
+fn an_install_keeps_honouring_a_settled_placement() {
+    let _home = HomeSandbox::new();
+    let item = pair("other-acc", "other-ref", 2000);
+    let key = crate::usage::identity_key("other-acc");
+    assert!(bare_item_may_take_source(
+        &item,
+        &pair("first-acc", "first-ref", 1000),
+        Some(&key)
+    ));
+}
+
+/// A pair is held by its refresh token alone: a store sharing only the access
+/// token holds another chain, and replacing the item would strand this one.
+#[test]
+fn an_install_does_not_take_a_shared_access_token_for_the_login() {
+    let _home = HomeSandbox::new();
+    assert!(!bare_item_may_take_source(
+        &pair("shared-acc", "item-ref", 2000),
+        &pair("shared-acc", "store-ref", 1000),
+        None
+    ));
+}
+
 #[test]
 fn a_writer_replaces_an_item_that_strands_nothing() {
     let _home = HomeSandbox::new();
@@ -242,7 +311,8 @@ fn a_first_capture_installs_over_the_login_it_just_saved() {
 }
 
 /// A second capture of another login installs the same way: its store holds
-/// the item's login, whichever profile the roster already names.
+/// the item's login, whichever profile the roster already names. A mint,
+/// which carries no refresh token, is held by its access token.
 #[test]
 fn a_second_capture_of_another_login_installs_over_it() {
     let _home = HomeSandbox::new();
@@ -256,9 +326,19 @@ fn a_second_capture_of_another_login_installs_over_it() {
         None
     ));
     let mint = serde_json::json!({ "claudeAiOauth": { "accessToken": "mint-acc" } });
-    assert!(
-        bare_item_may_take_source(&mint, &mint, None),
+    let tier = bare_item_login_tier(&mint).expect("a mint holds a login");
+    assert_eq!(
+        tier,
+        ("accessToken", "mint-acc"),
         "a mint matches on its access token"
+    );
+    assert!(store_holds_login_tier(&mint, tier));
+    assert!(
+        !store_holds_login_tier(
+            &serde_json::json!({ "claudeAiOauth": { "accessToken": "other-acc" } }),
+            tier
+        ),
+        "another mint holds another login"
     );
 }
 
@@ -429,7 +509,12 @@ fn every_settle_runs_above_its_gate_and_no_drain_blocks_on_a_probe() {
         "the drain settles above its AUTH-1 gate"
     );
     assert!(
-        item_body(daemon, "    fn boot(&self) {", "\n    }\n").contains(SETTLE),
+        item_body(daemon, "    fn boot(&self) {", "\n    }\n")
+            .contains("relink_active_at_boot(&active)"),
+        "the daemon's boot takes its one relink"
+    );
+    assert!(
+        item_body(daemon, "fn relink_active_at_boot(", "\n}\n").contains(SETTLE),
         "the daemon settles the bare item at boot, before its first relink"
     );
 }
@@ -606,9 +691,9 @@ fn a_switch_whose_lookup_fails_refuses_and_writes_nothing() {
     roster(&["a"], "a");
     let before = fs::read(store("a")).expect("read");
     let item = pair("succ-acc", "succ-ref", 2000);
-    for (writer, verb) in [
-        (BareItemWriter::Switch, "switching"),
-        (BareItemWriter::SignOut, "signing out"),
+    for (writer, verb, retry) in [
+        (BareItemWriter::Switch, "switching", "run the switch again"),
+        (BareItemWriter::SignOut, "signing out", "try again"),
     ] {
         let err = settle(&item, writer, Err("connection refused")).expect_err("refused");
         assert_eq!(
@@ -616,7 +701,7 @@ fn a_switch_whose_lookup_fails_refuses_and_writes_nothing() {
             format!(
                 "the macOS Keychain holds a login no clauth account has saved yet, and clauth \
                  could not look up its owner (connection refused); not {verb}, so that login \
-                 is not lost; run the switch again once online"
+                 is not lost; {retry} once online"
             )
         );
     }
@@ -1205,4 +1290,38 @@ fn a_carry_never_copies_a_chain_another_store_holds() {
     assert_eq!(err.to_string(), "this login is already saved in 'b'");
     assert_eq!(read_json(&store("a")), pair("at-a", "rt-a", 1), "a's store");
     assert_eq!(read_json(&store("b")), pair("at-x", "rt-x", 1), "b's store");
+}
+
+/// The prompt, the tip and the refusal, whole.
+#[test]
+fn an_unread_item_asks_and_refuses_in_its_own_words() {
+    let unread = BareItemUnplaced::Unread;
+
+    assert_eq!(
+        unread.question(),
+        "could not read the macOS Keychain, and it may hold a login no clauth account has saved"
+    );
+    assert_eq!(
+        unread.tip(),
+        Some(
+            "tip: run this on the Mac's own screen and allow the Keychain dialog, then clauth \
+             can read it"
+        )
+    );
+    assert!(!unread.offers_save(), "an unread login cannot be saved");
+    assert_eq!(
+        format!("{:#}", unread.refusal(BareItemWriter::Switch)),
+        "could not read the macOS Keychain, and it may hold a login no clauth account has \
+         saved; not switching, so that login is not lost; run the command again from a \
+         terminal to choose"
+    );
+
+    for other in [
+        BareItemUnplaced::NotCached,
+        BareItemUnplaced::SharedBy("a".into(), "b".into()),
+        BareItemUnplaced::UnknownAccount,
+        BareItemUnplaced::Expired,
+    ] {
+        assert!(other.offers_save(), "{other:?}");
+    }
 }

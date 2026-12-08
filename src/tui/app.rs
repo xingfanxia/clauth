@@ -24,7 +24,8 @@ use ratatui::text::Span;
 
 use crate::actions::{
     CaptureOwner, CaptureSnapshot, ChainEditRefusal, ChainRefusal, EnvKeyCollision,
-    RenamedButNotRelinked, capture_into_profile, capture_live_file_snapshot, capture_owner,
+    RenamedButNotRelinked, UnsavedLiveLogin, UnsavedLoginAnswer, UnsavedLoginOp,
+    capture_into_profile, capture_live_file_snapshot, capture_needs_item_read, capture_owner,
     capture_snapshot, classify_env_key, clear_profile_api_key, clear_profile_credentials,
     create_blank_profile, create_profile_from_login, delete_profile_taking_config,
     duplicate_profile, edit_profile_effort, edit_profile_endpoint, edit_profile_env,
@@ -1554,7 +1555,7 @@ pub(crate) enum ConfirmAction {
     /// Delete row on a profile with a live `clauth start` session: the unforced
     /// guard in `delete_profile_taking_config` refuses this, so confirm the deauth risk here
     /// and re-run the delete with `force`.
-    DeleteLiveSession(String),
+    DeleteLiveSession(String, UnsavedLoginAnswer),
     /// Fallback tab `+ add`: the candidate would mix api-key and oauth accounts
     /// in the chain. Confirm carries the add through; cancel returns to the
     /// picker. Non-destructive — the member can be removed after adding.
@@ -1951,14 +1952,17 @@ pub(crate) struct DivergenceForm {
 /// The bare macOS Keychain item as a TUI writer reads it, always on a worker:
 /// the settle before the write ([`crate::claude::settle_bare_keychain_item`]),
 /// the item as the user's answer finds it
-/// ([`crate::claude::read_bare_keychain_item`]), and where a `save` puts its
+/// ([`crate::claude::read_bare_keychain_item`]), where a `save` puts its
 /// login ([`crate::claude::bare_item_save`], off the settle's remembered
-/// lookup). `None` on [`App`] where no such item exists.
+/// lookup), and the item's modified time as a question about to be raised
+/// reads it ([`crate::keychain::unread_bare_item_modified_at`], which a
+/// `replace` answer binds to). `None` on [`App`] where no such item exists.
 #[derive(Clone, Copy)]
 pub(crate) struct BareItemSource {
     pub(crate) settle: fn(crate::claude::BareItemWriter) -> Result<crate::claude::BareItemSettle>,
     pub(crate) read: fn() -> Option<serde_json::Value>,
     pub(crate) save: fn(&serde_json::Value) -> crate::claude::BareItemSave,
+    pub(crate) modified: fn() -> Option<String>,
 }
 
 impl std::fmt::Debug for BareItemSource {
@@ -1974,6 +1978,7 @@ fn default_bare_item_source() -> Option<BareItemSource> {
         settle: crate::claude::settle_bare_keychain_item,
         read: crate::claude::read_bare_keychain_item,
         save: crate::claude::bare_item_save,
+        modified: crate::keychain::unread_bare_item_modified_at,
     })
 }
 
@@ -2005,9 +2010,13 @@ pub(crate) enum BareItemWrite {
     Rename,
     /// The `+ new` form's create, whose fresh login becomes the active one.
     NewAccount,
+    /// The same create over a stashed capture: its login was read when the
+    /// stash was made, so the settle only checks the item still reads.
+    NewCapturedAccount,
     Delete {
         name: ProfileName,
         force: bool,
+        answer: UnsavedLoginAnswer,
     },
     CaptureOverwrite {
         snapshot: Box<CaptureSnapshot>,
@@ -2022,11 +2031,19 @@ pub(crate) enum BareItemWrite {
         account: ProfileId,
         from: String,
     },
-    BlankCredentials(String),
+    BlankCredentials(ProfileName, UnsavedLoginAnswer),
     DiscardDivergence(String, Option<u64>),
     /// The divergence prompt's `overwrite` of the active profile, with the
     /// live login's fingerprint the prompt read.
     DivergenceOverwrite(String, Option<u64>),
+    /// The same `overwrite` over a logged-out shell: no login to capture, so
+    /// only the relink over the bare item is left. `unattended` when a
+    /// configured default ran it, with no key to answer a question.
+    ShellHeal {
+        active: String,
+        seen: Option<u64>,
+        unattended: bool,
+    },
     CaptureName {
         name: String,
         snapshot: Box<CaptureSnapshot>,
@@ -2043,21 +2060,63 @@ pub(crate) enum BareItemWrite {
 impl BareItemWrite {
     pub(crate) fn writer(&self) -> crate::claude::BareItemWriter {
         match self {
-            Self::SwitchOff | Self::Delete { .. } | Self::BlankCredentials(_) => {
-                crate::claude::BareItemWriter::SignOut
+            Self::SwitchOff => crate::claude::BareItemWriter::SignOut,
+            Self::Delete { .. } | Self::BlankCredentials(..) => {
+                crate::claude::BareItemWriter::SignOutOnly
             }
-            Self::BootRelink(_) => crate::claude::BareItemWriter::Relink,
+            Self::BootRelink(_) | Self::ShellHeal { .. } => crate::claude::BareItemWriter::Relink,
+            Self::Rename => crate::claude::BareItemWriter::Rename,
+            Self::NewCapturedAccount => crate::claude::BareItemWriter::HeldCapture,
+            // A finished browser login's re-login confirm: a login, which keeps
+            // a switch's settle like `Login`.
+            Self::CaptureOverwrite {
+                from_divergence: None,
+                copy: OverwriteCopy::Overwrote,
+                ..
+            } => crate::claude::BareItemWriter::Switch,
+            Self::CaptureOverwrite { snapshot, .. }
+            | Self::AdoptDivergence { snapshot, .. }
+            | Self::CaptureName { snapshot, .. }
+                if capture_needs_item_read(snapshot) =>
+            {
+                crate::claude::BareItemWriter::Capture
+            }
+            // Reads the live file only once this write runs, and a divergence
+            // stands on a login.
+            Self::DivergenceOverwrite(..) => crate::claude::BareItemWriter::Capture,
             Self::Switch { .. }
             | Self::UseRollingToken(_)
             | Self::ClearSessionToken(_)
-            | Self::Rename
             | Self::NewAccount
             | Self::CaptureOverwrite { .. }
             | Self::AdoptDivergence { .. }
             | Self::DiscardDivergence(..)
-            | Self::DivergenceOverwrite(..)
             | Self::CaptureName { .. }
             | Self::Login { .. } => crate::claude::BareItemWriter::Switch,
+        }
+    }
+
+    /// The writer the write's placement carries, which its sink's refusal
+    /// names: the settle's writer, or the write's own where no settle ran.
+    /// Except a capture whose store write lands before its relink and nothing
+    /// rolls it back. There the sink refuses in the relink's words, since
+    /// "nothing was captured" would be false; the settle still refuses
+    /// outright as a capture, before anything is written. A create whose
+    /// first-account link rolls the store back captured nothing, so the
+    /// capture text stays true there.
+    fn grant_writer(
+        &self,
+        settle_writer: Option<crate::claude::BareItemWriter>,
+    ) -> crate::claude::BareItemWriter {
+        match self {
+            Self::CaptureOverwrite { .. }
+            | Self::AdoptDivergence { .. }
+            | Self::DivergenceOverwrite(..)
+                if self.writer() == crate::claude::BareItemWriter::Capture =>
+            {
+                crate::claude::BareItemWriter::Relink
+            }
+            _ => settle_writer.unwrap_or_else(|| self.writer()),
         }
     }
 
@@ -2068,19 +2127,20 @@ impl BareItemWrite {
             Self::Switch { .. } | Self::UseRollingToken(_) => "switch failed",
             Self::SwitchOff => "switch-off failed",
             Self::Rename => "rename failed",
-            Self::NewAccount => "create failed",
+            Self::NewAccount | Self::NewCapturedAccount => "create failed",
             Self::Delete { .. } => "delete failed",
             Self::CaptureOverwrite {
                 copy: OverwriteCopy::Overwrote,
                 ..
             }
-            | Self::DivergenceOverwrite(..) => "overwrite failed",
+            | Self::DivergenceOverwrite(..)
+            | Self::ShellHeal { .. } => "overwrite failed",
             Self::AdoptDivergence { .. }
             | Self::CaptureOverwrite {
                 copy: OverwriteCopy::NewerLogin,
                 ..
             } => "save failed",
-            Self::BlankCredentials(_) => "log out failed",
+            Self::BlankCredentials(..) => "log out failed",
             Self::DiscardDivergence(..) => "discard failed",
             Self::CaptureName { .. } => "capture failed",
             Self::Login { .. } => "login failed",
@@ -2099,6 +2159,16 @@ pub(crate) enum BareItemChoice {
 impl BareItemChoice {
     pub(crate) const ALL: [Self; 3] = [Self::Save, Self::Replace, Self::Cancel];
 
+    /// The rows the question about `unplaced` offers. An unread login cannot
+    /// be saved.
+    pub(crate) fn offered(unplaced: &crate::claude::BareItemUnplaced) -> &'static [Self] {
+        if unplaced.offers_save() {
+            &Self::ALL
+        } else {
+            &[Self::Replace, Self::Cancel]
+        }
+    }
+
     pub(crate) fn key(self) -> char {
         match self {
             Self::Save => 's',
@@ -2115,16 +2185,19 @@ impl BareItemChoice {
         }
     }
 
-    /// What the choice does, naming the held write's operation.
-    pub(crate) fn description(self, writer: crate::claude::BareItemWriter) -> String {
+    /// What the choice does, naming the held write's operation and what
+    /// replacing `unplaced` costs.
+    pub(crate) fn description(
+        self,
+        writer: crate::claude::BareItemWriter,
+        unplaced: &crate::claude::BareItemUnplaced,
+    ) -> String {
         let action = writer.action();
         match self {
             Self::Save => {
                 format!("save it as an account (asks for a name if none matches), then {action}")
             }
-            Self::Replace => {
-                format!("{action} anyway; that account will need a browser login again")
-            }
+            Self::Replace => format!("{action} anyway; {}", unplaced.replace_cost()),
             Self::Cancel => "leave everything as it is".to_string(),
         }
     }
@@ -2135,7 +2208,14 @@ impl BareItemChoice {
 #[derive(Debug, Clone)]
 pub(crate) struct BareItemForm {
     pub(crate) unplaced: crate::claude::BareItemUnplaced,
+    /// The item's modified time as the question was raised read it, which a
+    /// `replace` answer binds to: `None` when that read gave nothing, so the
+    /// answer binds to nothing and the record alone decides.
+    pub(crate) as_of: Option<String>,
     pub(crate) write: BareItemWrite,
+    /// The settle writer the question was raised under: the choice copy names
+    /// its operation, and a `save` answer's refusal does too.
+    pub(crate) writer: crate::claude::BareItemWriter,
     pub(crate) cursor: usize,
     pub(crate) scroll: std::cell::Cell<usize>,
     pub(crate) viewport: std::cell::Cell<usize>,
@@ -2145,11 +2225,29 @@ pub(crate) struct BareItemForm {
 }
 
 impl BareItemForm {
-    pub(crate) fn new(unplaced: crate::claude::BareItemUnplaced, write: BareItemWrite) -> Self {
+    /// The question as [`spawn_bare_item_question`] raised it, carrying the
+    /// item's modified time `as_of` so the `replace` answer binds to it, and
+    /// `writer`, the settle writer the settle ran as, which the choice copy
+    /// and a `save` answer's refusal name. The cursor opens on the row that
+    /// loses nothing: `save`, or with none `cancel`, so `replace` is never one
+    /// stray ↵ away.
+    pub(crate) fn new_as_of(
+        unplaced: crate::claude::BareItemUnplaced,
+        as_of: Option<String>,
+        write: BareItemWrite,
+        writer: crate::claude::BareItemWriter,
+    ) -> Self {
+        let cursor = if unplaced.offers_save() {
+            0
+        } else {
+            BareItemChoice::offered(&unplaced).len() - 1
+        };
         Self {
             unplaced,
+            as_of,
             write,
-            cursor: 0,
+            writer,
+            cursor,
             scroll: std::cell::Cell::new(0),
             viewport: std::cell::Cell::new(0),
             starts: std::cell::RefCell::new(Vec::new()),
@@ -2172,6 +2270,9 @@ pub(crate) struct BareItemOwnerForm {
     /// the pick saves the item only while it still holds that login.
     pub(crate) login: Option<[u8; 32]>,
     pub(crate) write: BareItemWrite,
+    /// The writer the save's refusal names, carried from the question the save
+    /// answered.
+    pub(crate) writer: crate::claude::BareItemWriter,
     pub(crate) cursor: usize,
     pub(crate) scroll: std::cell::Cell<usize>,
     pub(crate) viewport: std::cell::Cell<usize>,
@@ -2181,17 +2282,21 @@ pub(crate) struct BareItemOwnerForm {
 }
 
 impl BareItemOwnerForm {
+    /// The picker for `write`'s `save`: `writer` is the settle writer the
+    /// question was asked as, which the save's refusal names.
     pub(crate) fn new(
         owners: [ProfileName; 2],
         accounts: [impl Into<Option<ProfileId>>; 2],
         login: Option<[u8; 32]>,
         write: BareItemWrite,
+        writer: crate::claude::BareItemWriter,
     ) -> Self {
         Self {
             owners,
             accounts: accounts.map(Into::into),
             login,
             write,
+            writer,
             cursor: 0,
             scroll: std::cell::Cell::new(0),
             viewport: std::cell::Cell::new(0),
@@ -2272,6 +2377,134 @@ impl CaptureOwnerForm {
     }
 }
 
+/// An answer to [`Modal::UnsavedLogin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnsavedLoginChoice {
+    /// Save the live login into another account through the divergence
+    /// picker, then go on with the operation.
+    SaveElsewhere,
+    /// Go on with the operation, losing the live login.
+    Anyway,
+    Cancel,
+}
+
+impl UnsavedLoginChoice {
+    pub(crate) const ALL: [Self; 3] = [Self::SaveElsewhere, Self::Anyway, Self::Cancel];
+
+    pub(crate) fn label(self, op: UnsavedLoginOp) -> &'static str {
+        match (self, op) {
+            (Self::SaveElsewhere, _) => "save it to another account…",
+            (Self::Anyway, UnsavedLoginOp::Delete) => "delete anyway",
+            (Self::Anyway, UnsavedLoginOp::LogOut) => "log out anyway",
+            (Self::Cancel, _) => "cancel",
+        }
+    }
+
+    pub(crate) fn description(self) -> Option<&'static str> {
+        match self {
+            Self::SaveElsewhere => None,
+            Self::Anyway => Some("the unsaved login is lost for good"),
+            Self::Cancel => Some("leave everything as it is"),
+        }
+    }
+}
+
+/// The live login's address as [`Modal::UnsavedLogin`] shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LiveEmail {
+    /// The `/profile` probe is still out: the row's value is blank.
+    Probing,
+    /// The probe answered; `None` when it could not learn an address.
+    Landed(Option<String>),
+}
+
+/// A delete or log out of the active account `name` would remove a live login
+/// no account stores: save it into another account first, go on anyway, or
+/// cancel. Every answer covers the login the question read (`seen`).
+#[derive(Debug, Clone)]
+pub(crate) struct UnsavedLoginForm {
+    pub(crate) name: ProfileName,
+    pub(crate) op: UnsavedLoginOp,
+    /// The live login's token fingerprint when the question opened, for the
+    /// save-elsewhere picker's own change check.
+    pub(crate) seen: Option<u64>,
+    /// The live file's byte fingerprint when the question opened: the login a
+    /// `delete anyway` / `log out anyway` answer names, which the hold re-reads.
+    pub(crate) live_file: Option<u64>,
+    /// The tag of the probe whose answer fills `live_email`.
+    pub(crate) probe: u64,
+    pub(crate) live_email: LiveEmail,
+    pub(crate) account_email: Option<String>,
+    pub(crate) cursor: usize,
+    pub(crate) scroll: std::cell::Cell<usize>,
+    pub(crate) viewport: std::cell::Cell<usize>,
+    pub(crate) starts: std::cell::RefCell<Vec<usize>>,
+    pub(crate) block_ends: std::cell::RefCell<Vec<usize>>,
+    pub(crate) total: std::cell::Cell<usize>,
+}
+
+impl UnsavedLoginForm {
+    /// The question with the live address still probing; the cursor opens on
+    /// the row that loses nothing.
+    pub(crate) fn new(
+        name: ProfileName,
+        op: UnsavedLoginOp,
+        seen: Option<u64>,
+        live_file: Option<u64>,
+        probe: u64,
+        account_email: Option<String>,
+    ) -> Self {
+        Self {
+            name,
+            op,
+            seen,
+            live_file,
+            probe,
+            live_email: LiveEmail::Probing,
+            account_email,
+            cursor: 0,
+            scroll: std::cell::Cell::new(0),
+            viewport: std::cell::Cell::new(0),
+            starts: std::cell::RefCell::new(Vec::new()),
+            block_ends: std::cell::RefCell::new(Vec::new()),
+            total: std::cell::Cell::new(0),
+        }
+    }
+
+    /// The question's head, naming the operation.
+    pub(crate) fn head(&self) -> String {
+        let verb = match self.op {
+            UnsavedLoginOp::Delete => "deleting",
+            UnsavedLoginOp::LogOut => "logging out",
+        };
+        format!(
+            "~/.claude holds a login no clauth account has saved, and {verb} '{}' removes it.",
+            self.name
+        )
+    }
+
+    /// The two email rows: the live address blank while its probe is out.
+    pub(crate) fn email_rows(&self) -> [String; 2] {
+        let live = match &self.live_email {
+            LiveEmail::Probing => "",
+            LiveEmail::Landed(email) => email.as_deref().unwrap_or(crate::actions::UNKNOWN_EMAIL),
+        };
+        let account = self
+            .account_email
+            .as_deref()
+            .unwrap_or(crate::actions::UNKNOWN_EMAIL);
+        crate::actions::unsaved_login_rows(&self.name, live, account)
+    }
+}
+
+/// An operation waiting on the save its [`Modal::UnsavedLogin`] question
+/// started: once a divergence save from `name` lands, the operation goes on.
+#[derive(Debug, Clone)]
+pub(crate) struct UnsavedLoginResume {
+    pub(crate) name: ProfileName,
+    pub(crate) op: UnsavedLoginOp,
+}
+
 /// What a capture overwrite says it did: the name prompt's overwrite of a
 /// colliding profile, or [`CaptureOwnerChoice::SaveInto`]'s newer login.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2297,6 +2530,31 @@ impl OverwriteCopy {
     }
 }
 
+/// What a settle or an answer to [`Modal::BareItem`] leaves a held write's
+/// gate, for the thread that runs the write to enter
+/// ([`enter_bare_item_placement`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BareItemGrant {
+    placed: Option<[u8; 32]>,
+    /// The user answered `replace`, bound to the item's modified time as the
+    /// question read it: the write goes on over an item it cannot read only
+    /// while the item's modified time still equals it.
+    replacing_unread: crate::claude::UnreadPermit,
+    /// The writer the sink's refusal names: the settle's, except a capture
+    /// whose store write lands before its relink.
+    writer: crate::claude::BareItemWriter,
+}
+
+impl Default for BareItemGrant {
+    fn default() -> Self {
+        Self {
+            placed: None,
+            replacing_unread: crate::claude::UnreadPermit::Unanswered,
+            writer: crate::claude::BareItemWriter::Switch,
+        }
+    }
+}
+
 /// What a bare-item worker posts back to the UI thread for a held write.
 pub(crate) struct BareItemAnswer {
     write: BareItemWrite,
@@ -2304,11 +2562,58 @@ pub(crate) struct BareItemAnswer {
 }
 
 enum BareItemOutcome {
-    /// A settle answered, the first or one after a save.
-    Settled(Result<crate::claude::BareItemSettle>),
-    /// `replace`: the key the writer guards take to replace the item as the
-    /// answer found it.
-    Replace(Option<[u8; 32]>),
+    /// A settle answered, the first or one after a save, under the writer it
+    /// ran as; or a save whose owner's store keeps a later login placed the
+    /// item itself, under the writer the write's settle would run as. The
+    /// write's placement carries what [`BareItemWrite::grant_writer`] makes of
+    /// that writer, so its sink refusal names the operation the write
+    /// performs. `None` where neither happened: the write's mirror arm leaves
+    /// the item alone, the save before the settle failed, or the worker ended
+    /// before it could post its own answer.
+    Settled {
+        settled: Result<crate::claude::BareItemSettled>,
+        writer: Option<crate::claude::BareItemWriter>,
+    },
+    /// The settle could not place the login: the question is raised under the
+    /// writer the settle ran as, so its rows and a `save` answer's refusal
+    /// name the operation the settle judged.
+    NeedsChoice {
+        unplaced: crate::claude::BareItemUnplaced,
+        writer: crate::claude::BareItemWriter,
+    },
+    /// A settle for a write nobody started met an unread item: the write is
+    /// refused, and the item's modified time read on the same worker arms the
+    /// unattended latch, keyed on the writer the refusal settled as.
+    RefusedUnread {
+        mdat: Option<String>,
+        writer: crate::claude::BareItemWriter,
+    },
+    /// The unattended latch's re-queue probe: the item's modified time read
+    /// on a worker, and the latch the probe was spawned under. Its answer
+    /// clears the latch only while that same latch still stands and the
+    /// modified time moved; the scheduler's next re-queue then dispatches
+    /// again, with every check it has, and announces there.
+    LatchProbe {
+        mdat: Option<String>,
+        under: Option<UnreadItemRefusal>,
+    },
+    /// The latch probe's worker ended before it could post its own answer (a
+    /// panic): its route's flight ends, and nothing else changes.
+    LatchProbeLost,
+    /// A question to raise: the settle could not place the login, and the
+    /// item's modified time was read before the modal shows, so a `replace`
+    /// answer binds to the item as the question found it.
+    Question {
+        unplaced: crate::claude::BareItemUnplaced,
+        as_of: Option<String>,
+        /// The settle writer the question is raised under: the choice copy
+        /// names its operation, and a `save` answer's refusal does too.
+        writer: crate::claude::BareItemWriter,
+    },
+    /// `replace`, or an unsaved-login discard covering the item: the key the
+    /// writer guards take to replace the item as it was read, and, for a
+    /// `replace`, the permit to replace one it cannot read.
+    Replace(BareItemGrant),
     /// `save` found no profile cached with the login's account: a new one
     /// takes it, under a name the user types.
     NameNeeded {
@@ -2317,9 +2622,14 @@ enum BareItemOutcome {
     },
     /// `save` found two profiles cached with the login's account: the user
     /// picks which one takes it. Carries the account each name held when
-    /// the save named it (none for a proxy account, never claimed), and the
-    /// login's key.
-    OwnerNeeded([ProfileName; 2], [Option<ProfileId>; 2], Option<[u8; 32]>),
+    /// the save named it (none for a proxy account, never claimed), the
+    /// login's key, and the writer the save's refusal names.
+    OwnerNeeded(
+        [ProfileName; 2],
+        [Option<ProfileId>; 2],
+        Option<[u8; 32]>,
+        crate::claude::BareItemWriter,
+    ),
     /// `save` found the one profile cached with the login's account to be a
     /// proxy account, never claimed: the save is refused.
     ProxyOwner(ProfileName),
@@ -2338,9 +2648,12 @@ pub(crate) struct DivergenceNotice {
     /// profile (see [`DivergenceForm::sibling`]); drives the banner wording.
     pub(crate) sibling: Option<ProfileName>,
     /// SipHash of the live access token at identification time — the memo that
-    /// keeps the 1Hz poll from re-running the owner lookup while the live login
-    /// is unchanged.
+    /// keeps the 1Hz poll from re-running the owner lookup, or a configured
+    /// default, while the live login is unchanged.
     pub(crate) fingerprint: Option<u64>,
+    /// A write nobody started for this login was refused over an unread
+    /// Keychain item: the notice stands, and no attempt repeats for this login.
+    pub(crate) refused: bool,
 }
 
 impl DivergenceNotice {
@@ -2798,6 +3111,9 @@ pub(crate) enum Modal {
     /// clauth put a lost `cleanupPeriodDays` back: keep the number or remove
     /// it.
     TranscriptCleanup(TranscriptCleanupForm),
+    /// A delete or log out of the active account would remove a live login
+    /// no account stores: save it elsewhere first, go on anyway, or cancel.
+    UnsavedLogin(UnsavedLoginForm),
 }
 
 /// The `TRANSCRIPT CLEANUP` question over the number clauth put back.
@@ -6473,6 +6789,26 @@ pub(crate) struct App {
     /// reconcile; <kbd>d</kbd> opens the resolver from it. In-memory only — a
     /// restart re-evaluates.
     pub(crate) divergence_pending: Option<DivergenceNotice>,
+    /// The pair a refused queued switch latched on (the scheduler's queued
+    /// switch over an unread Keychain item): while the live login and the
+    /// item's modified time both still match, the switch dispatch skips its
+    /// settle, so the refusal costs one settle read and one toast per login
+    /// and item state. The pair is checked by one probe's attribute read on
+    /// a worker, at most one probe in flight per route: a latched re-queue
+    /// spawns one while none is in flight and reads nothing beside one. A
+    /// new login, a moved item, or a key-pressed write, retries. The queued
+    /// wrap-off has its own latch ([`App::switch_off_unread_item_refusal`]):
+    /// one route's refusal never holds another route back.
+    pub(crate) unread_item_refusal: Option<UnreadItemRefusal>,
+    /// The wrap-off route's own [`App::unread_item_refusal`]: a queued
+    /// wrap-off consults and probes only this latch, so a queued switch's
+    /// refusal never holds it back.
+    pub(crate) switch_off_unread_item_refusal: Option<UnreadItemRefusal>,
+    /// Whether a latch probe is in flight for the queued switch route: a
+    /// latched re-queue while one is in flight spawns none.
+    pub(crate) switch_probe_in_flight: bool,
+    /// The same for the queued switch-off route.
+    pub(crate) switch_off_probe_in_flight: bool,
     /// Throttle for the Services tab's per-tick live refresh (job store +
     /// wiring + herdr config); recompute fires at most once per
     /// `SERVICES_REFRESH_INTERVAL`.
@@ -6692,7 +7028,7 @@ pub(crate) struct App {
     bare_item_tx: std::sync::mpsc::Sender<BareItemAnswer>,
     /// The settled placement a resumed write takes at its gate instead of
     /// settling again; set only across [`resume_bare_item_write`]'s call.
-    bare_item_ready: Option<Option<[u8; 32]>>,
+    bare_item_ready: Option<BareItemGrant>,
     /// Non-switch Keychain checks still running on their workers
     /// ([`begin_bare_item_check`]): the [`BARE_ITEM_CHECKING`] toast stays
     /// up past its TTL while any runs, and goes once none does.
@@ -6715,6 +7051,20 @@ pub(crate) struct App {
     /// drained in `on_tick`.
     capture_probe_rx: std::sync::mpsc::Receiver<CaptureProbeAnswer>,
     capture_probe_tx: std::sync::mpsc::Sender<CaptureProbeAnswer>,
+    /// Capture probes not yet answered: a divergence save waiting on one still
+    /// runs. The count drops when the drain receives the answer, or when a
+    /// worker exits without sending one, so a panicked probe never leaves it up.
+    capture_probes_pending: Arc<AtomicUsize>,
+    /// [`Modal::UnsavedLogin`]'s live-address probe answers, tagged with the
+    /// question they fill ([`open_unsaved_login_question`]); drained in
+    /// `on_tick`.
+    unsaved_login_probe_rx: std::sync::mpsc::Receiver<(u64, Option<String>)>,
+    unsaved_login_probe_tx: std::sync::mpsc::Sender<(u64, Option<String>)>,
+    /// The last probe tag handed out.
+    unsaved_login_probe: u64,
+    /// The delete or log out a `save it to another account…` answer holds
+    /// until its save lands; dropped once the save's flow ends without one.
+    unsaved_login_resume: Option<UnsavedLoginResume>,
     /// The login [`NamePromptAction::SaveBareItem`]'s prompt names a new
     /// profile for, the account its lookup proved, and the write it holds.
     pub(crate) bare_item_naming: Option<BareItemNaming>,
@@ -7099,6 +7449,7 @@ impl App {
         let (unsaved_login_tx, unsaved_login_rx) = std::sync::mpsc::channel();
         let (capture_login_tx, capture_login_rx) = std::sync::mpsc::channel();
         let (capture_probe_tx, capture_probe_rx) = std::sync::mpsc::channel();
+        let (unsaved_login_probe_tx, unsaved_login_probe_rx) = std::sync::mpsc::channel();
         let (codex_login_url_tx, codex_login_url_rx) = std::sync::mpsc::channel();
         let (codex_login_result_tx, codex_login_result_rx) = std::sync::mpsc::channel();
         let (codex_new_login_result_tx, codex_new_login_result_rx) = std::sync::mpsc::channel();
@@ -7412,6 +7763,10 @@ impl App {
             banner: None,
             last_divergence_check: Some(Instant::now()),
             divergence_pending: None,
+            unread_item_refusal: None,
+            switch_off_unread_item_refusal: None,
+            switch_probe_in_flight: false,
+            switch_off_probe_in_flight: false,
             last_services_refresh: Instant::now(),
             reconcile_done: false,
             bootstrap_started: false,
@@ -7479,6 +7834,11 @@ impl App {
             capture_login_tx,
             capture_probe_rx,
             capture_probe_tx,
+            capture_probes_pending: Arc::new(AtomicUsize::new(0)),
+            unsaved_login_probe_rx,
+            unsaved_login_probe_tx,
+            unsaved_login_probe: 0,
+            unsaved_login_resume: None,
             bare_item_naming: None,
         };
         // A dead login survives a restart: the live mirror starts from the
@@ -7805,36 +8165,54 @@ impl App {
 
             if let Some(active) = active {
                 let write = BareItemWrite::BootRelink(active.clone());
-                let writer = write.writer();
+                let writer = settle_writer(&write);
+                let own_writer = write.grant_writer(None);
                 let answer = BareItemAnswerGuard::new(bare_item_tx.clone(), write.clone());
                 let _check = check;
                 // One settle answers for the relink here and the startup
                 // one-shot's write after it. A login only the user can place
                 // holds the relink until they answer; a failed settle leaves
                 // the relink to its own guard, which keeps an unsaved login in
-                // place.
-                match settle_bare_keychain_item(source, writer) {
-                    Ok(crate::claude::BareItemSettle::Settled(settled)) => {
-                        if let Some(notice) = &settled.notice {
-                            post_bare_item_notice(&bare_item_tx, &write, notice);
-                        }
-                        if let Ok(mut boot) = boot_bare_item.lock() {
-                            *boot = Some(settled.placed);
-                        }
-                        let _placed = enter_bare_item_placement(settled.placed);
+                // place. A write whose mirror arm leaves the item alone
+                // settles nothing.
+                match writer {
+                    None => {
+                        let _placed = enter_bare_item_placement(BareItemGrant {
+                            writer: own_writer,
+                            ..BareItemGrant::default()
+                        });
                         relink_at_boot(&active);
                         answer.disarm();
                     }
-                    Ok(crate::claude::BareItemSettle::NeedsChoice(unplaced)) => {
-                        answer.send(BareItemOutcome::Settled(Ok(
-                            crate::claude::BareItemSettle::NeedsChoice(unplaced),
-                        )));
-                    }
-                    Err(e) => {
-                        crate::logline::logline!("clauth: {e:#}");
-                        relink_at_boot(&active);
-                        answer.disarm();
-                    }
+                    Some(writer) => match settle_bare_keychain_item(source, writer) {
+                        Ok(crate::claude::BareItemSettle::Settled(settled)) => {
+                            if let Some(notice) = &settled.notice {
+                                post_bare_item_notice(&bare_item_tx, &write, notice);
+                            }
+                            if let Ok(mut boot) = boot_bare_item.lock() {
+                                *boot = Some(settled.placed);
+                            }
+                            let _placed = enter_bare_item_placement(BareItemGrant {
+                                placed: settled.placed,
+                                writer,
+                                ..BareItemGrant::default()
+                            });
+                            relink_at_boot(&active);
+                            answer.disarm();
+                        }
+                        Ok(crate::claude::BareItemSettle::NeedsChoice(unplaced)) => {
+                            answer.send(BareItemOutcome::NeedsChoice { unplaced, writer });
+                        }
+                        Err(e) => {
+                            crate::logline::logline!("clauth: {e:#}");
+                            let _placed = enter_bare_item_placement(BareItemGrant {
+                                writer: own_writer,
+                                ..BareItemGrant::default()
+                            });
+                            relink_at_boot(&active);
+                            answer.disarm();
+                        }
+                    },
                 }
             }
 
@@ -8127,17 +8505,23 @@ impl App {
             // The one-shot may switch or switch off under its own locks, over
             // the bare item the bootstrap worker settled for its relink; it
             // holds that settle's placement and settles nothing itself. With
-            // no settle to hold (one the user must answer, or one that
-            // failed) the one-shot skips: the scheduler's next decision
-            // reaches the switch gate, which settles again.
+            // no settle to hold (one the user must answer, one that failed, or
+            // a write whose mirror arm leaves the item alone) the one-shot
+            // skips: the scheduler's next decision reaches the switch gate,
+            // which settles again.
             let boot_placed = self.boot_bare_item.lock().ok().and_then(|mut b| b.take());
-            let _placed = boot_placed.map(enter_bare_item_placement);
+            let _placed = boot_placed.map(|placed| {
+                enter_bare_item_placement(BareItemGrant {
+                    placed,
+                    ..BareItemGrant::default()
+                })
+            });
             let active_fresh =
                 active_fresh && (self.bare_item_source.is_none() || boot_placed.is_some());
             if active_fresh {
                 // In-memory rate only (`history_cache`) — never a disk read
                 // under any guard; see `active_burn_rate`.
-                auto_switch_if_needed(
+                match auto_switch_if_needed(
                     &self.config,
                     rate,
                     &self.usage_store,
@@ -8147,9 +8531,16 @@ impl App {
                     &self.poll_streaks,
                     &self.third_party_streaks,
                     &self.kick_blocks,
-                )
-                .ok()
-                .flatten()
+                ) {
+                    Ok(switched) => switched,
+                    Err(e) => {
+                        // A sink refusal in the gap between the boot settle
+                        // and this write must not vanish: the scheduler's
+                        // next decision re-settles it.
+                        crate::logline::logline!("clauth: the startup auto-switch skipped: {e:#}");
+                        None
+                    }
+                }
             } else {
                 None
             }
@@ -8611,7 +9002,10 @@ impl App {
     pub(crate) fn refresh_unsaved_live_login(&mut self) {
         let config = Arc::clone(&self.config);
         let unsaved = move || {
-            capture_snapshot().is_ok_and(|snap| {
+            // A failed Keychain read refuses the capture, not the row: a live
+            // file's login keeps it up, and the press says why.
+            let snapshot = capture_snapshot().or_else(|_| capture_live_file_snapshot());
+            snapshot.is_ok_and(|snap| {
                 !snapshot_is_empty(&snap)
                     && find_matching_oauth_profile(
                         &Self::lock_config(&config),
@@ -9848,6 +10242,21 @@ fn seed_startup_stores(app: &App) {
     );
 }
 
+/// A snapshot with no key behind it and no toast ahead of it (startup, shutdown)
+/// names a first-login adoption the unread Keychain item refused on the event
+/// line: the adopt's own label and the question's first line, with nothing
+/// switched and no command to rerun.
+fn log_refused_adoption(snapshot: Result<()>) {
+    if let Err(e) = snapshot
+        && crate::claude::is_bare_item_unread_refusal(&e)
+    {
+        crate::logline::logline!(
+            "clauth: adopt failed: {}",
+            crate::claude::BareItemUnplaced::Unread.question()
+        );
+    }
+}
+
 /// Startup credential reconciliation, non-blocking. Judges the live
 /// `~/.claude/.credentials.json` through the SAME cascade the 1Hz poll uses
 /// ([`reconcile_decision`]): against the install source, never the
@@ -9873,7 +10282,7 @@ pub(super) fn reconcile_startup(app: &mut App) {
 
     if matches!(verdict, DivergenceVerdict::Clean) {
         let mut cfg = app.config();
-        let _ = snapshot_active_credentials(&mut cfg);
+        log_refused_adoption(snapshot_active_credentials(&mut cfg));
         // Drop the config guard before seeding: the stores rank BELOW config,
         // so seeding under the guard would invert the lock order.
         drop(cfg);
@@ -19224,24 +19633,10 @@ fn run_admin_edit(
     }
 }
 
-/// Escapes an untrusted value for a detail line or toast slot: a control
-/// character, a bidi formatting character, or a prose marker code point is
-/// spelled as its visible `\u{…}` form so an untrusted string off the feed, a
-/// tool's stdout or stderr, or a record read off another program's file can
-/// neither inject into the terminal, reorder a line, nor style the cells after
-/// it; every other character passes through unchanged. Applied at the producer
-/// where the untrusted value enters the copy.
-pub(crate) fn escape_control(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c.is_control() || crate::format::reorders_display(c) || prose::is_marker(c) {
-                c.escape_default().to_string()
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
-}
+// Every surface escapes untrusted copy through one helper (`crate::format`),
+// so the non-TUI layers need no path into this module. Kept re-exported here
+// for the many in-module and render-module call sites.
+pub(crate) use crate::format::escape_control;
 
 /// A pool provider's auth mode as the pool detail's `family` row reads it:
 /// the family name, or the unknown mode's own string (control-escaped).
@@ -19256,11 +19651,21 @@ pub(crate) fn pool_auth_label(auth: &crate::gateway_admin::PoolAuth) -> String {
     }
 }
 
+/// A first account's refusal in the short form a toast holds.
+fn first_account_refusal_text(err: &anyhow::Error) -> Option<String> {
+    err.downcast_ref::<crate::actions::FirstAccountRefusal>()
+        .map(crate::actions::FirstAccountRefusal::short_text)
+}
+
 /// A compact toast detail from an `anyhow::Error`: the root cause first (it
 /// must stay on screen), then the rest of the chain outermost-first, joined by
 /// ` · `. Paths stay in full there — they may clip, the cause may not. Logs
-/// and the CLI keep the full `{e:#}` Display.
-fn error_toast_detail(err: &anyhow::Error) -> String {
+/// and the CLI keep the full `{e:#}` Display. A first account's refusal shows
+/// its short form alone.
+pub(super) fn error_toast_detail(err: &anyhow::Error) -> String {
+    if let Some(short) = first_account_refusal_text(err) {
+        return short;
+    }
     let chain: Vec<String> = err.chain().map(ToString::to_string).collect();
     match chain.as_slice() {
         [] => String::new(),
@@ -19788,7 +20193,8 @@ fn reorder_main_cursor(app: &mut App, delta: i32) {
 pub(crate) struct SwitchGateResult {
     name: ProfileName,
     /// The switch was dispatched by the pending-switch queue, not by the user:
-    /// a release landing while its gate ran drops it at the drain.
+    /// a release landing while its gate ran drops it at the drain, and an
+    /// unread item its settle met refuses rather than asks.
     queued: bool,
     gate: SwitchGate,
 }
@@ -19803,6 +20209,8 @@ impl SwitchGateResult {
             gate: SwitchGate::Gated {
                 gate,
                 settled: crate::claude::BareItemSettled::default(),
+                replacing_unread: crate::claude::UnreadPermit::default(),
+                writer: crate::claude::BareItemWriter::Switch,
             },
         }
     }
@@ -19822,6 +20230,11 @@ enum SwitchGate {
     Gated {
         gate: oauth::AuthGate,
         settled: crate::claude::BareItemSettled,
+        /// The user answered `replace`, on the UI thread that runs the write.
+        replacing_unread: crate::claude::UnreadPermit,
+        /// The writer the settle ran as: the write's placement carries it, so
+        /// its sink refusal names the operation the settle judged.
+        writer: crate::claude::BareItemWriter,
     },
     Held(BareItemOutcome),
 }
@@ -19833,10 +20246,57 @@ fn perform_switch(app: &mut App, name: &ProfileName) {
     switch_to(app, name, false);
 }
 
-/// Execute a decision the scheduler queued: the same switch as the user's, but
-/// a release landing while its gate runs drops it at `drain_switch_gates`
-/// instead of moving the account.
-fn perform_queued_switch(app: &mut App, name: &ProfileName) {
+/// What the unattended latch recorded of a refusal: the live login's
+/// fingerprint (`None` for a logged-out shell or an unreadable live file),
+/// the bare item's modified time as the refusing settle's worker read it
+/// (`None` when the attribute read gave nothing), and the writer the refusal
+/// settled as. A switch's re-queue re-compares the fingerprint and the writer
+/// on the tick thread before it skips a settle — one route carries two
+/// writers (a switch installs or signs out, judged on its target's source) —
+/// and one probe's attribute read on a worker re-compares the item's modified
+/// time; a latched re-queue while that probe is in flight reads nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnreadItemRefusal {
+    fingerprint: Option<u64>,
+    item_modified: Option<String>,
+    writer: crate::claude::BareItemWriter,
+}
+
+/// Execute a decision the scheduler queued, with no key behind it: the same
+/// switch as the user's, but a release landing while its gate runs drops it
+/// at `drain_switch_gates` instead of moving the account, and a refusal of
+/// its last attempt stands while the live login and the writer the refusal
+/// settled as both match what the refusal saw — the switch route carries two
+/// writers, and a latch must hold only the one it refused. A latched
+/// re-queue spawns a probe while none is in flight — the one probe's worker
+/// reads the item's modified time, so a latched re-queue costs one attribute
+/// read only when it spawns one, and never a second toast; the probe's
+/// answer clears the latch once the modified time moved, and the scheduler's
+/// next re-queue runs this dispatch again, with every check it has, and
+/// announces there. A key-pressed switch still asks.
+fn perform_queued_switch(app: &mut App, name: &ProfileName, announce: String) {
+    // The writer this switch settles as, read off the target's install
+    // source: a queued switch whose write only signs the item out is judged
+    // on its own writer and goes on over exit 36.
+    let writer = crate::claude::switch_settle_writer(name);
+    let latched = app.unread_item_refusal.as_ref().is_some_and(|refusal| {
+        refusal.fingerprint == live_creds_fingerprint() && refusal.writer == writer
+    });
+    if latched {
+        if !app.switch_probe_in_flight {
+            app.switch_probe_in_flight = true;
+            spawn_unread_item_probe(
+                app,
+                BareItemWrite::Switch {
+                    name: name.clone(),
+                    queued: true,
+                },
+            );
+        }
+        return;
+    }
+    app.toast(ToastKind::Warning, announce);
+    app.set_tab_activity(Tab::Overview, ToastKind::Warning);
     switch_to(app, name, true);
 }
 
@@ -19876,7 +20336,7 @@ fn switch_to(app: &mut App, name: &ProfileName, queued: bool) {
     if disk_active.as_deref() == Some(name) && !crate::claude::live_login_saved_elsewhere(name) {
         #[cfg(test)]
         crate::testutil::switch_race_seam::run();
-        finalize_switch(app, name, None, false, queued);
+        finalize_switch(app, name, BareItemGrant::default(), false, queued);
         return;
     }
     spawn_switch_gate(app, name.clone(), oauth::refresh_result, queued);
@@ -19894,7 +20354,8 @@ fn switch_to(app: &mut App, name: &ProfileName, queued: bool) {
 /// drain clears it. `refresher` is injected so tests gate offline; under
 /// `cfg(test)` the gate runs synchronously — a detached worker would race the
 /// test's `HomeSandbox` (the gate persists `auth_broken` transitions to home
-/// paths).
+/// paths). A `queued` switch's settle that meets an unread item refuses
+/// instead of asking: nobody pressed a key to answer it.
 fn spawn_switch_gate<F>(app: &mut App, name: ProfileName, refresher: F, queued: bool)
 where
     F: Fn(&str, Option<&str>) -> std::result::Result<oauth::TokenResponse, oauth::RefreshError>
@@ -19919,6 +20380,7 @@ where
             sender: std::sync::mpsc::Sender<SwitchGateResult>,
             settling: bool,
             sent: bool,
+            writer: crate::claude::BareItemWriter,
         }
         impl Drop for SwitchGateAnswerGuard {
             fn drop(&mut self) {
@@ -19926,9 +20388,10 @@ where
                     return;
                 }
                 let gate = if self.settling {
-                    SwitchGate::Held(BareItemOutcome::Settled(Err(anyhow::anyhow!(
-                        WORKER_PANICKED
-                    ))))
+                    SwitchGate::Held(BareItemOutcome::Settled {
+                        settled: Err(anyhow::anyhow!(WORKER_PANICKED)),
+                        writer: None,
+                    })
                 } else {
                     SwitchGate::Gated {
                         gate: oauth::AuthGate::Transient(crate::format::Transient::new(
@@ -19936,6 +20399,8 @@ where
                             crate::format::Retry::Stated,
                         )),
                         settled: crate::claude::BareItemSettled::default(),
+                        replacing_unread: crate::claude::UnreadPermit::default(),
+                        writer: self.writer,
                     }
                 };
                 let _ = self.sender.send(SwitchGateResult {
@@ -19945,30 +20410,57 @@ where
                 });
             }
         }
+        // The writer the settle runs as: the one a resumed grant carries, else
+        // the target's mirror arm now. The write's placement carries it, so
+        // its sink refusal names the operation the settle judged.
+        let settle_writer = ready.as_ref().map_or_else(
+            || crate::claude::switch_settle_writer(&name),
+            |grant| grant.writer,
+        );
         let mut answer = SwitchGateAnswerGuard {
             name: name.clone(),
             queued,
             sender,
             settling: true,
             sent: false,
+            writer: settle_writer,
+        };
+        let replacing_unread = ready
+            .as_ref()
+            .map_or_default(|grant| grant.replacing_unread.clone());
+        // The item's modified time read beside the settle, on this worker: a
+        // refusal of a queued switch records it in the latch. A resumed gate
+        // runs no settle, so it reads nothing.
+        let modified = if queued && ready.is_none() {
+            source.as_ref().and_then(|source| (source.modified)())
+        } else {
+            None
         };
         let settle = match ready {
-            Some(placed) => Ok(crate::claude::BareItemSettle::Settled(
+            Some(grant) => Ok(crate::claude::BareItemSettle::Settled(
                 crate::claude::BareItemSettled {
                     notice: None,
                     saved_into: None,
-                    placed,
+                    placed: grant.placed,
                 },
             )),
-            None => settle_bare_keychain_item(source, crate::claude::BareItemWriter::Switch),
+            None => settle_bare_keychain_item(source, settle_writer),
         };
         answer.settling = false;
         let gate = match settle {
             Ok(crate::claude::BareItemSettle::Settled(settled)) => SwitchGate::Gated {
                 gate: oauth::ensure_installable(&config, &name, refresher, None),
                 settled,
+                replacing_unread,
+                writer: settle_writer,
             },
-            held => SwitchGate::Held(BareItemOutcome::Settled(held)),
+            Ok(crate::claude::BareItemSettle::NeedsChoice(
+                crate::claude::BareItemUnplaced::Unread,
+            )) if queued => SwitchGate::Held(BareItemOutcome::RefusedUnread {
+                mdat: modified,
+                writer: settle_writer,
+            }),
+            held => SwitchGate::Held(settle_outcome(held, settle_writer)),
         };
         let _ = answer.sender.send(SwitchGateResult { name, queued, gate });
         answer.sent = true;
@@ -20035,10 +20527,80 @@ fn settle_bare_keychain_item(
     }
 }
 
-/// Hold `placed` for the writer guards on the calling thread, which must be
+/// The settle writer for a TUI bare-item write, decided by the write's own
+/// mirror arm ([`crate::claude::sign_out_settle_writer`],
+/// [`crate::claude::leave_settle_writer`]): `None` where the arm leaves the
+/// item alone, and the write settles nothing. Runs on a worker: it reads the
+/// target's install source.
+fn settle_writer(write: &BareItemWrite) -> Option<crate::claude::BareItemWriter> {
+    match write {
+        BareItemWrite::Switch { name, .. } => Some(crate::claude::switch_settle_writer(name)),
+        // The guarded relink: a login-less account's write leaves the item.
+        BareItemWrite::BootRelink(name) => crate::claude::leave_settle_writer(
+            crate::claude::install_source_path(name).ok().as_deref(),
+            crate::claude::BareItemWriter::Relink,
+        ),
+        BareItemWrite::Rename => {
+            // The write renames the active profile, whose store moves to the
+            // new name: the pre-move install source, read off disk (the Setup
+            // draft names the active account), is the one the relink judges.
+            // No active on disk reads as linkable, which asks more, never
+            // less.
+            let active = crate::profile::active_profile_name();
+            crate::claude::leave_settle_writer(
+                active
+                    .as_ref()
+                    .and_then(|name| crate::claude::install_source_path(name).ok())
+                    .as_deref(),
+                crate::claude::BareItemWriter::Rename,
+            )
+        }
+        // The clear's write judges the POST-clear store: the sidecar is gone
+        // when its forcing relink resolves the source.
+        BareItemWrite::ClearSessionToken(name) => Some(crate::claude::sign_out_settle_writer(
+            crate::profile::profile_subpath(name, "credentials.json")
+                .ok()
+                .as_deref(),
+            crate::claude::BareItemWriter::Switch,
+            crate::claude::BareItemWriter::SignOutOnly,
+        )),
+        // The logged-out shell's overwrite is the forcing relink alone.
+        BareItemWrite::ShellHeal { active, .. } => Some(crate::claude::sign_out_settle_writer(
+            crate::claude::install_source_path(&ProfileName::from(active.as_str()))
+                .ok()
+                .as_deref(),
+            crate::claude::BareItemWriter::Relink,
+            crate::claude::BareItemWriter::SignOutOnly,
+        )),
+        // A fixed-writer route names its writer here, so a new variant cannot
+        // inherit another route's settle.
+        BareItemWrite::SwitchOff => Some(crate::claude::BareItemWriter::SignOut),
+        BareItemWrite::Delete { .. } | BareItemWrite::BlankCredentials(..) => {
+            Some(crate::claude::BareItemWriter::SignOutOnly)
+        }
+        BareItemWrite::NewCapturedAccount => Some(crate::claude::BareItemWriter::HeldCapture),
+        BareItemWrite::DivergenceOverwrite(..) => Some(crate::claude::BareItemWriter::Capture),
+        BareItemWrite::UseRollingToken(_)
+        | BareItemWrite::NewAccount
+        | BareItemWrite::DiscardDivergence(..)
+        | BareItemWrite::Login { .. } => Some(crate::claude::BareItemWriter::Switch),
+        // The capture-shaped responses settle as their snapshot needs: a
+        // capture whose store write lands before its relink refuses outright.
+        BareItemWrite::CaptureOverwrite { .. }
+        | BareItemWrite::AdoptDivergence { .. }
+        | BareItemWrite::CaptureName { .. } => Some(write.writer()),
+    }
+}
+
+/// Hold `grant` for the writer guards on the calling thread, which must be
 /// the thread that runs the write: the placement is thread-local.
-fn enter_bare_item_placement(placed: Option<[u8; 32]>) -> crate::claude::BareItemPlacement {
-    let placement = crate::claude::BareItemPlacement::enter(placed);
+fn enter_bare_item_placement(grant: BareItemGrant) -> crate::claude::BareItemPlacement {
+    let placement = crate::claude::BareItemPlacement::enter_for(grant.placed, grant.writer);
+    let placement = match grant.replacing_unread {
+        crate::claude::UnreadPermit::Unconditional => placement.replacing_unread(),
+        crate::claude::UnreadPermit::Answer(as_of) => placement.replacing_unread_as_of(as_of),
+        crate::claude::UnreadPermit::Unanswered => placement,
+    };
     #[cfg(test)]
     probe_bare_item_placement();
     placement
@@ -20049,14 +20611,18 @@ fn enter_bare_item_placement(placed: Option<[u8; 32]>) -> crate::claude::BareIte
 /// takes what its settle or the user's answer left ([`App::bare_item_ready`]);
 /// a fresh one settles on a worker, and [`drain_bare_item_answers`] runs it
 /// again once the settle lets it write, or asks the user.
-fn bare_item_gate(app: &mut App, write: BareItemWrite) -> Option<crate::claude::BareItemPlacement> {
-    if let Some(placed) = app.bare_item_ready.take() {
-        return Some(enter_bare_item_placement(placed));
+fn bare_item_gate(
+    app: &mut App,
+    write: BareItemWrite,
+    unattended: bool,
+) -> Option<crate::claude::BareItemPlacement> {
+    if let Some(grant) = app.bare_item_ready.take() {
+        return Some(enter_bare_item_placement(grant));
     }
     if app.bare_item_source.is_none() {
-        return Some(enter_bare_item_placement(None));
+        return Some(enter_bare_item_placement(BareItemGrant::default()));
     }
-    spawn_bare_item_settle(app, write);
+    spawn_bare_item_settle(app, write, unattended);
     None
 }
 
@@ -20065,18 +20631,169 @@ fn bare_item_gate(app: &mut App, write: BareItemWrite) -> Option<crate::claude::
 /// over the network.
 const BARE_ITEM_CHECKING: &str = "checking the macOS Keychain login…";
 
+/// The outcome a settle posts: a question it could not place and every settled
+/// answer travel with the writer the settle ran as, so the question's rows, a
+/// `save` answer's refusal and the write's own placement name that writer.
+fn settle_outcome(
+    settle: Result<crate::claude::BareItemSettle>,
+    writer: crate::claude::BareItemWriter,
+) -> BareItemOutcome {
+    match settle {
+        Ok(crate::claude::BareItemSettle::NeedsChoice(unplaced)) => {
+            BareItemOutcome::NeedsChoice { unplaced, writer }
+        }
+        Ok(crate::claude::BareItemSettle::Settled(settled)) => BareItemOutcome::Settled {
+            settled: Ok(settled),
+            writer: Some(writer),
+        },
+        Err(e) => BareItemOutcome::Settled {
+            settled: Err(e),
+            writer: Some(writer),
+        },
+    }
+}
+
 /// Settle the bare item for `write` on a worker and post the answer.
-fn spawn_bare_item_settle(app: &mut App, write: BareItemWrite) {
+fn spawn_bare_item_settle(app: &mut App, write: BareItemWrite, unattended: bool) {
     let check = begin_bare_item_check(app, &write);
     let source = app.bare_item_source;
     let tx = app.bare_item_tx.clone();
     spawn_worker(move || {
-        let writer = write.writer();
+        let writer = settle_writer(&write);
+        // A delete or log out carries what its unsaved-login question was
+        // told: a discard may cover a readable item holding that same login,
+        // so the item's own question never appears.
+        let unsaved_answer = match &write {
+            BareItemWrite::Delete { answer, .. } | BareItemWrite::BlankCredentials(_, answer) => {
+                *answer
+            }
+            BareItemWrite::BootRelink(_)
+            | BareItemWrite::Switch { .. }
+            | BareItemWrite::SwitchOff
+            | BareItemWrite::ClearSessionToken(_)
+            | BareItemWrite::UseRollingToken(_)
+            | BareItemWrite::Rename
+            | BareItemWrite::NewAccount
+            | BareItemWrite::NewCapturedAccount
+            | BareItemWrite::CaptureOverwrite { .. }
+            | BareItemWrite::AdoptDivergence { .. }
+            | BareItemWrite::DiscardDivergence(..)
+            | BareItemWrite::DivergenceOverwrite(..)
+            | BareItemWrite::ShellHeal { .. }
+            | BareItemWrite::CaptureName { .. }
+            | BareItemWrite::Login { .. } => UnsavedLoginAnswer::Unasked,
+        };
+        let grant_writer = write.grant_writer(writer);
         let answer = BareItemAnswerGuard::new(tx, write);
         let _check = check;
-        answer.send(BareItemOutcome::Settled(settle_bare_keychain_item(
-            source, writer,
-        )));
+        // The item's modified time read beside the settle, on this worker: a
+        // refusal of an unattended write records it in the latch.
+        let modified = if unattended {
+            source.as_ref().and_then(|source| (source.modified)())
+        } else {
+            None
+        };
+        answer.send(match writer {
+            // The write's mirror arm leaves the item alone: settle nothing,
+            // and the write goes on under its own guards.
+            None => BareItemOutcome::Settled {
+                settled: Ok(crate::claude::BareItemSettled::default()),
+                writer: None,
+            },
+            Some(writer) => match settle_bare_keychain_item(source, writer) {
+                Ok(crate::claude::BareItemSettle::NeedsChoice(unplaced)) => {
+                    match crate::actions::discard_answer_item_cover(
+                        unsaved_answer,
+                        &unplaced,
+                        || {
+                            let source = source?;
+                            (source.read)()
+                        },
+                    ) {
+                        crate::actions::DiscardItemCover::Covered(placed) => {
+                            BareItemOutcome::Replace(BareItemGrant {
+                                placed,
+                                writer: grant_writer,
+                                ..BareItemGrant::default()
+                            })
+                        }
+                        crate::actions::DiscardItemCover::Uncovered
+                            if matches!(unplaced, crate::claude::BareItemUnplaced::Unread)
+                                && unattended =>
+                        {
+                            BareItemOutcome::RefusedUnread {
+                                mdat: modified,
+                                writer,
+                            }
+                        }
+                        crate::actions::DiscardItemCover::Uncovered => {
+                            BareItemOutcome::NeedsChoice { unplaced, writer }
+                        }
+                    }
+                }
+                other => settle_outcome(other, writer),
+            },
+        });
+    });
+}
+
+/// Read the bare item's modified time on a worker for the unattended latch's
+/// probe check. The answer carries the latch the probe was spawned under and
+/// clears the latch only while that same latch still stands and the modified
+/// time moved, so the scheduler's next re-queue re-runs the dispatch and
+/// announces there.
+fn spawn_unread_item_probe(app: &mut App, write: BareItemWrite) {
+    let source = app.bare_item_source;
+    let under = match &write {
+        BareItemWrite::Switch { .. } => app.unread_item_refusal.clone(),
+        BareItemWrite::SwitchOff => app.switch_off_unread_item_refusal.clone(),
+        _ => unreachable!("only the scheduler's queued writes probe: {write:?}"),
+    };
+    let tx = app.bare_item_tx.clone();
+    spawn_worker(move || {
+        // A dropped answer ends its route's flight and changes nothing else,
+        // so a later latched re-queue probes again; the latch stands as it
+        // was.
+        let answer = BareItemAnswerGuard::for_probe(tx, write);
+        let mdat = source.and_then(|source| (source.modified)());
+        answer.send(BareItemOutcome::LatchProbe { mdat, under });
+    });
+}
+
+/// End the flight a probe answer closed on its route, so a later latched
+/// re-queue may spawn another.
+fn end_probe_flight(app: &mut App, write: &BareItemWrite) {
+    match write {
+        BareItemWrite::Switch { .. } => app.switch_probe_in_flight = false,
+        BareItemWrite::SwitchOff => app.switch_off_probe_in_flight = false,
+        _ => unreachable!("only the scheduler's queued writes probe: {write:?}"),
+    }
+}
+
+/// Raise the question a settle could not place: read the item's modified time
+/// on a worker BEFORE the modal shows, so a `replace` answer binds to the
+/// item as the question found it and a login written after the answer reads
+/// as changed at the sink. `writer` is the settle writer the settle ran as:
+/// the choice copy and a `save` answer's refusal name it, so no later read
+/// can name another operation.
+fn spawn_bare_item_question(
+    app: &mut App,
+    unplaced: crate::claude::BareItemUnplaced,
+    write: BareItemWrite,
+    writer: crate::claude::BareItemWriter,
+) {
+    let check = begin_bare_item_check(app, &write);
+    let source = app.bare_item_source;
+    let tx = app.bare_item_tx.clone();
+    spawn_worker(move || {
+        let answer = BareItemAnswerGuard::new(tx, write);
+        let _check = check;
+        let as_of = source.and_then(|source| (source.modified)());
+        answer.send(BareItemOutcome::Question {
+            unplaced,
+            as_of,
+            writer,
+        });
     });
 }
 
@@ -20084,12 +20801,16 @@ fn spawn_bare_item_settle(app: &mut App, write: BareItemWrite) {
 const WORKER_PANICKED: &str = "clauth hit an internal error, restart clauth";
 
 /// A bare-item worker's answer for its held write. Dropped unsent, as a
-/// panicked worker drops it, it posts a failed settle, so the write the user
-/// asked for toasts its failure rather than vanishing. Declared before the
-/// worker's [`BareItemCheck`], so the check is down before this posts.
+/// panicked worker drops it, it posts the outcome `lost` names — a failed
+/// settle, so the write the user asked for toasts its failure rather than
+/// vanishing; a latch probe ends its route's flight and changes nothing else.
+/// Declared before the worker's [`BareItemCheck`], so the check is down
+/// before this posts.
 struct BareItemAnswerGuard {
     tx: std::sync::mpsc::Sender<BareItemAnswer>,
     write: Option<BareItemWrite>,
+    /// The outcome a dropped unsent answer posts.
+    lost: fn() -> BareItemOutcome,
 }
 
 impl BareItemAnswerGuard {
@@ -20097,6 +20818,20 @@ impl BareItemAnswerGuard {
         Self {
             tx,
             write: Some(write),
+            lost: || BareItemOutcome::Settled {
+                settled: Err(anyhow::anyhow!(WORKER_PANICKED)),
+                writer: None,
+            },
+        }
+    }
+
+    /// A latch probe's worker: a dropped answer ends its route's flight and
+    /// changes nothing else.
+    fn for_probe(tx: std::sync::mpsc::Sender<BareItemAnswer>, write: BareItemWrite) -> Self {
+        Self {
+            tx,
+            write: Some(write),
+            lost: || BareItemOutcome::LatchProbeLost,
         }
     }
 
@@ -20117,7 +20852,7 @@ impl Drop for BareItemAnswerGuard {
         if let Some(write) = self.write.take() {
             drop(self.tx.send(BareItemAnswer {
                 write,
-                outcome: BareItemOutcome::Settled(Err(anyhow::anyhow!(WORKER_PANICKED))),
+                outcome: (self.lost)(),
             }));
         }
     }
@@ -20264,7 +20999,12 @@ fn drain_bare_item_answers(app: &mut App) {
         let Ok(BareItemAnswer { write, outcome }) = app.bare_item_rx.try_recv() else {
             return;
         };
-        if let BareItemWrite::Switch { name, .. } = &write {
+        if let BareItemWrite::Switch { name, .. } = &write
+            && !matches!(
+                outcome,
+                BareItemOutcome::LatchProbe { .. } | BareItemOutcome::LatchProbeLost
+            )
+        {
             clear_activity(&app.activity, name);
         }
         if !app.exit_wait {
@@ -20292,26 +21032,101 @@ fn abandon_bare_item_write(app: &mut App, write: &BareItemWrite) {
 
 /// A settle that lets the write go shows what it saved (its carry has
 /// landed) and runs the write again; one only the user can place asks; a
-/// failed one toasts the write's own failure.
+/// failed one toasts the write's own failure. A queued write's unread
+/// question is refused by its raiser before posting
+/// ([`spawn_bare_item_settle`], [`spawn_switch_gate`]); an unattended shell
+/// heal's is refused here.
 fn land_bare_item_outcome(app: &mut App, write: BareItemWrite, outcome: BareItemOutcome) {
+    if let BareItemOutcome::RefusedUnread { mdat, writer } = &outcome {
+        refuse_unattended_held_write(app, &write, mdat.clone(), *writer);
+        return;
+    }
+    if matches!(outcome, BareItemOutcome::LatchProbeLost) {
+        // A probe whose worker ended without an answer still ends its route's
+        // flight, so a later latched re-queue probes again.
+        end_probe_flight(app, &write);
+        return;
+    }
+    if let BareItemOutcome::LatchProbe { mdat, under } = &outcome {
+        // The probe's flight ends on its route, whatever its answer finds:
+        // a later latched re-queue may spawn again.
+        end_probe_flight(app, &write);
+        // No latch, or a latch other than the one the probe was spawned
+        // under, changes nothing: the probe may only clear its own route's
+        // latch.
+        let latch = match &write {
+            BareItemWrite::Switch { .. } => &mut app.unread_item_refusal,
+            BareItemWrite::SwitchOff => &mut app.switch_off_unread_item_refusal,
+            _ => unreachable!("only the scheduler's queued writes probe: {write:?}"),
+        };
+        let Some(standing) = latch.as_ref() else {
+            return;
+        };
+        if Some(standing) != under.as_ref() {
+            return;
+        }
+        // The modified time the refusal saw still holds: the latch stands.
+        if standing.item_modified.as_deref() == mdat.as_deref() {
+            return;
+        }
+        // The modified time moved: the latch clears, and the scheduler's next
+        // re-queue re-runs the dispatch, with every check it has, and
+        // announces there.
+        *latch = None;
+        return;
+    }
+    if let (
+        BareItemOutcome::NeedsChoice {
+            unplaced: crate::claude::BareItemUnplaced::Unread,
+            ..
+        },
+        BareItemWrite::ShellHeal {
+            active,
+            unattended: true,
+            ..
+        },
+    ) = (&outcome, &write)
+    {
+        refuse_unattended(app, active, write.failed());
+        return;
+    }
     match outcome {
-        BareItemOutcome::Settled(Ok(crate::claude::BareItemSettle::Settled(settled))) => {
+        BareItemOutcome::Settled {
+            settled: Ok(settled),
+            writer,
+        } => {
             if let Some(notice) = settled.notice {
                 toast_bare_item_notice(app, notice);
             }
-            resume_bare_item_write(app, write, settled.placed);
+            let grant = BareItemGrant {
+                placed: settled.placed,
+                writer: write.grant_writer(writer),
+                ..BareItemGrant::default()
+            };
+            resume_bare_item_write(app, write, grant);
         }
-        BareItemOutcome::Settled(Ok(crate::claude::BareItemSettle::NeedsChoice(unplaced))) => {
-            app.open_modal(Modal::BareItem(BareItemForm::new(unplaced, write)));
+        BareItemOutcome::NeedsChoice { unplaced, writer } => {
+            spawn_bare_item_question(app, unplaced, write, writer);
         }
-        BareItemOutcome::Settled(Err(e)) => {
+        BareItemOutcome::Question {
+            unplaced,
+            as_of,
+            writer,
+        } => {
+            app.open_modal(Modal::BareItem(BareItemForm::new_as_of(
+                unplaced, as_of, write, writer,
+            )));
+        }
+        BareItemOutcome::Settled {
+            settled: Err(e), ..
+        } => {
             abandon_bare_item_write(app, &write);
             app.toast(
                 ToastKind::Danger,
                 format!("{}\n{}", write.failed(), escape_control(&format!("{e:#}"))),
             );
         }
-        BareItemOutcome::Replace(placed) => resume_bare_item_write(app, write, placed),
+        BareItemOutcome::Replace(grant) => resume_bare_item_write(app, write, grant),
         BareItemOutcome::NameNeeded { login, account } => {
             app.bare_item_naming = Some(BareItemNaming {
                 login,
@@ -20323,18 +21138,29 @@ fn land_bare_item_outcome(app: &mut App, write: BareItemWrite, outcome: BareItem
                 action: NamePromptAction::SaveBareItem,
             }));
         }
-        BareItemOutcome::OwnerNeeded(owners, accounts, login) => {
+        BareItemOutcome::OwnerNeeded(owners, accounts, login, writer) => {
             app.open_modal(Modal::BareItemOwner(BareItemOwnerForm::new(
-                owners, accounts, login, write,
+                owners, accounts, login, write, writer,
             )));
         }
         BareItemOutcome::ProxyOwner(owner) => {
             if !relogin_refused_off_proxy(app, owner.as_str()) {
                 let unclaimed = crate::claude::bare_item_owner_unclaimed(&owner);
-                land_bare_item_outcome(app, write, BareItemOutcome::Settled(Err(unclaimed)));
+                land_bare_item_outcome(
+                    app,
+                    write,
+                    BareItemOutcome::Settled {
+                        settled: Err(unclaimed),
+                        writer: None,
+                    },
+                );
             }
         }
         BareItemOutcome::NotSaved(notice) => toast_bare_item_notice(app, notice),
+        // Handled in the arms above, before the question or write runs.
+        BareItemOutcome::RefusedUnread { .. }
+        | BareItemOutcome::LatchProbe { .. }
+        | BareItemOutcome::LatchProbeLost => unreachable!("handled above"),
     }
 }
 
@@ -20374,13 +21200,68 @@ fn relink_at_boot(name: &crate::profile::ProfileName) {
     }
 }
 
-/// Run a held write again: its gate takes `placed` instead of settling.
-fn resume_bare_item_write(app: &mut App, write: BareItemWrite, placed: Option<[u8; 32]>) {
-    app.bare_item_ready = Some(placed);
+/// A write nobody started for `active`'s live login met an unread Keychain
+/// item: nothing asks, the write's own label toasts, and the banner stands for
+/// <kbd>d</kbd>, whose resolver can ask.
+fn refuse_unattended(app: &mut App, active: &str, label: &str) {
+    app.toast(
+        ToastKind::Danger,
+        format!(
+            "{label}\n{}",
+            crate::claude::BareItemUnplaced::Unread.question()
+        ),
+    );
+    let sibling = live_login_sibling_owner(app, active);
+    app.divergence_pending = Some(DivergenceNotice {
+        active: active.to_string(),
+        sibling,
+        fingerprint: live_creds_fingerprint(),
+        refused: true,
+    });
+}
+
+/// A write the scheduler queued met an unread Keychain item: nothing asks,
+/// the write's own label toasts, and the write's route's own latch remembers
+/// the live login, the item's modified time and the writer the refusal
+/// settled as, so the next scans re-settle nothing and re-toast nothing
+/// while they hold. A switch's re-queue re-compares the fingerprint and the
+/// writer on the tick thread, and one probe's attribute read on a worker
+/// re-compares the item's modified time, at most one probe in flight per
+/// route. A key-pressed write still asks.
+fn refuse_unattended_held_write(
+    app: &mut App,
+    write: &BareItemWrite,
+    mdat: Option<String>,
+    writer: crate::claude::BareItemWriter,
+) {
+    let latch = match write {
+        BareItemWrite::Switch { .. } => &mut app.unread_item_refusal,
+        BareItemWrite::SwitchOff => &mut app.switch_off_unread_item_refusal,
+        _ => unreachable!("only the scheduler's queued writes latch: {write:?}"),
+    };
+    *latch = Some(UnreadItemRefusal {
+        fingerprint: live_creds_fingerprint(),
+        item_modified: mdat,
+        writer,
+    });
+    app.toast(
+        ToastKind::Danger,
+        format!(
+            "{}\n{}",
+            write.failed(),
+            crate::claude::BareItemUnplaced::Unread.question()
+        ),
+    );
+}
+
+/// Run a held write again: its gate takes `grant` instead of settling.
+fn resume_bare_item_write(app: &mut App, write: BareItemWrite, grant: BareItemGrant) {
+    app.bare_item_ready = Some(grant);
     match write {
         BareItemWrite::BootRelink(name) => {
             if app.config().is_active(&name)
-                && let Some(_placed) = bare_item_gate(app, BareItemWrite::BootRelink(name.clone()))
+                && let Some(_placed) =
+                    bare_item_gate(app, BareItemWrite::BootRelink(name.clone()), false)
             {
                 relink_at_boot(&name);
                 app.refresh_unsaved_live_login();
@@ -20395,8 +21276,12 @@ fn resume_bare_item_write(app: &mut App, write: BareItemWrite, placed: Option<[u
         BareItemWrite::Rename => {
             commit_rename(app);
         }
-        BareItemWrite::NewAccount => commit_new_account(app),
-        BareItemWrite::Delete { name, force } => finish_delete(app, &name, force),
+        BareItemWrite::NewAccount | BareItemWrite::NewCapturedAccount => commit_new_account(app),
+        BareItemWrite::Delete {
+            name,
+            force,
+            answer,
+        } => finish_delete(app, &name, force, answer),
         BareItemWrite::CaptureOverwrite {
             snapshot,
             name,
@@ -20415,12 +21300,17 @@ fn resume_bare_item_write(app: &mut App, write: BareItemWrite, placed: Option<[u
                 ConfirmAction::AdoptDivergence(snapshot, name, account, from),
             );
         }
-        BareItemWrite::BlankCredentials(name) => {
-            run_confirm_action(app, ConfirmAction::BlankCredentials(name));
-        }
+        BareItemWrite::BlankCredentials(name, answer) => log_out(app, &name, answer),
         BareItemWrite::DiscardDivergence(name, seen) => run_discard_divergence(app, &name, seen),
         BareItemWrite::DivergenceOverwrite(active, seen) => {
             run_divergence_choice(app, &active, DivergenceChoice::Overwrite, seen);
+        }
+        BareItemWrite::ShellHeal {
+            active,
+            seen,
+            unattended,
+        } => {
+            run_divergence_answer(app, &active, DivergenceChoice::Overwrite, seen, unattended);
         }
         BareItemWrite::CaptureName {
             name,
@@ -20442,7 +21332,8 @@ fn handle_bare_item_key(app: &mut App, key: KeyEvent) {
     let Some(Modal::BareItem(form)) = app.modals.last_mut() else {
         return;
     };
-    let last = BareItemChoice::ALL.len() - 1;
+    let choices = BareItemChoice::offered(&form.unplaced);
+    let last = choices.len() - 1;
     let choice = match key.code {
         KeyCode::Up => {
             form.cursor = if form.cursor == 0 {
@@ -20494,28 +21385,38 @@ fn handle_bare_item_key(app: &mut App, key: KeyEvent) {
             form.cursor = next;
             return;
         }
-        KeyCode::Enter => BareItemChoice::ALL[form.cursor.min(last)],
+        KeyCode::Enter => choices[form.cursor.min(last)],
         KeyCode::Esc | KeyCode::Char('q') => BareItemChoice::Cancel,
         KeyCode::Char(c) => {
             let c = c.to_ascii_lowercase();
-            let Some(choice) = BareItemChoice::ALL.into_iter().find(|ch| ch.key() == c) else {
+            let Some(choice) = choices.iter().find(|ch| ch.key() == c) else {
                 return;
             };
-            choice
+            *choice
         }
         _ => return,
     };
     let Some(Modal::BareItem(form)) = app.pop_modal() else {
         return;
     };
-    answer_bare_item(app, form.write, choice);
+    answer_bare_item(app, form.write, form.writer, form.as_of, choice);
 }
 
 /// `save` and `replace` read the item as the answer finds it, on a worker:
 /// `save` puts its login into the profile cached with its account (or asks
-/// for a new one's name) and settles again; `replace` hands the write the
-/// key its guards replace the item by. `cancel` writes nothing.
-fn answer_bare_item(app: &mut App, write: BareItemWrite, choice: BareItemChoice) {
+/// for a new one's name) and settles again under the write's mirror arm as
+/// the carry left it; `replace` hands the write the key its guards replace
+/// the item by, bound to `as_of`, the item's modified time as the question
+/// read it. `writer` is the settle writer the question was asked under,
+/// which a save's refusal and the replace's placement name. `cancel` writes
+/// nothing.
+fn answer_bare_item(
+    app: &mut App,
+    write: BareItemWrite,
+    writer: crate::claude::BareItemWriter,
+    as_of: Option<String>,
+    choice: BareItemChoice,
+) {
     let source = app.bare_item_source;
     let tx = app.bare_item_tx.clone();
     match choice {
@@ -20523,8 +21424,7 @@ fn answer_bare_item(app: &mut App, write: BareItemWrite, choice: BareItemChoice)
         BareItemChoice::Save => {
             let check = begin_bare_item_check(app, &write);
             spawn_worker(move || {
-                let writer = write.writer();
-                let answer = BareItemAnswerGuard::new(tx, write);
+                let answer = BareItemAnswerGuard::new(tx, write.clone());
                 let _check = check;
                 let item = source.and_then(|source| (source.read)().map(|item| (source, item)));
                 let saved = match item {
@@ -20555,6 +21455,7 @@ fn answer_bare_item(app: &mut App, write: BareItemWrite, choice: BareItemChoice)
                                         [first, second],
                                         accounts,
                                         crate::claude::bare_item_login_key(&item),
+                                        writer,
                                     ));
                                     return;
                                 }
@@ -20568,11 +21469,16 @@ fn answer_bare_item(app: &mut App, write: BareItemWrite, choice: BareItemChoice)
                     },
                     None => Ok(None),
                 };
+                // The write's mirror arm as the save's carry left it: a save
+                // can change what a store holds, so the arm read before it
+                // may be stale.
+                let writer = settle_writer(&write);
                 answer.send(settle_after_save(source, writer, saved));
             });
         }
         BareItemChoice::Replace => {
             let check = begin_bare_item_check(app, &write);
+            let grant_writer = write.grant_writer(Some(writer));
             spawn_worker(move || {
                 let answer = BareItemAnswerGuard::new(tx, write);
                 let _check = check;
@@ -20580,7 +21486,11 @@ fn answer_bare_item(app: &mut App, write: BareItemWrite, choice: BareItemChoice)
                     .and_then(|source| (source.read)())
                     .as_ref()
                     .and_then(crate::claude::bare_item_replacement);
-                answer.send(BareItemOutcome::Replace(placed));
+                answer.send(BareItemOutcome::Replace(BareItemGrant {
+                    placed,
+                    writer: grant_writer,
+                    replacing_unread: crate::claude::UnreadPermit::Answer(as_of),
+                }));
             });
         }
     }
@@ -20612,7 +21522,7 @@ fn handle_bare_item_owner_key(app: &mut App, key: KeyEvent) {
             } else {
                 (second, second_account)
             };
-            save_bare_item_into_owner(app, form.write, owner, account, form.login);
+            save_bare_item_into_owner(app, form.write, form.writer, owner, account, form.login);
         }
         _ => {}
     }
@@ -20620,14 +21530,17 @@ fn handle_bare_item_owner_key(app: &mut App, key: KeyEvent) {
 
 /// Carry the item's login into `owner` on a worker while the item still
 /// holds `login`, the one the question was about, then settle again for the
-/// held write. An item holding another login by now is never saved into
-/// `owner`, whose account it may not be: the settle asks about it afresh. The
-/// save lands only while `owner` still holds `account`, claimed when the
-/// question opened (none for a proxy account). A proxy account `owner` is
-/// refused at the press, which drops the held write as a cancel does.
+/// held write under the write's mirror arm as the carry left it. An item
+/// holding another login by now is never saved into `owner`, whose account it
+/// may not be: the settle asks about it afresh. The save lands only while
+/// `owner` still holds `account`, claimed when the question opened (none for
+/// a proxy account). A proxy account `owner` is refused at the press, which
+/// drops the held write as a cancel does. `writer` is the settle writer the
+/// question was asked under, which the save's refusal names.
 fn save_bare_item_into_owner(
     app: &mut App,
     write: BareItemWrite,
+    writer: crate::claude::BareItemWriter,
     owner: ProfileName,
     account: Option<ProfileId>,
     login: Option<[u8; 32]>,
@@ -20639,8 +21552,7 @@ fn save_bare_item_into_owner(
     let tx = app.bare_item_tx.clone();
     let check = begin_bare_item_check(app, &write);
     spawn_worker(move || {
-        let writer = write.writer();
-        let answer = BareItemAnswerGuard::new(tx, write);
+        let answer = BareItemAnswerGuard::new(tx, write.clone());
         let _check = check;
         let saved = match source.and_then(|source| (source.read)()) {
             Some(item) if login.is_some() && crate::claude::bare_item_login_key(&item) == login => {
@@ -20648,6 +21560,8 @@ fn save_bare_item_into_owner(
             }
             Some(_) | None => Ok(None),
         };
+        // The write's mirror arm as the carry left it, as in the save arm.
+        let writer = settle_writer(&write);
         answer.send(settle_after_save(source, writer, saved));
     });
 }
@@ -20655,22 +21569,34 @@ fn save_bare_item_into_owner(
 /// What a `save` posts once its carry ran: a store that kept a later login
 /// lets the held write go on over the item (`placed`), as the settle's own
 /// carry does, since settling again would ask the same question; otherwise
-/// the settle runs again.
+/// the settle runs again under `writer`, the write's mirror arm as the carry
+/// left it, or settles nothing where that arm now leaves the item alone.
 fn settle_after_save(
     source: Option<BareItemSource>,
-    writer: crate::claude::BareItemWriter,
+    writer: Option<crate::claude::BareItemWriter>,
     saved: Result<Option<[u8; 32]>>,
 ) -> BareItemOutcome {
-    BareItemOutcome::Settled(saved.and_then(|kept| match kept {
-        Some(placed) => Ok(crate::claude::BareItemSettle::Settled(
-            crate::claude::BareItemSettled {
+    match saved {
+        Ok(Some(placed)) => BareItemOutcome::Settled {
+            settled: Ok(crate::claude::BareItemSettled {
                 notice: None,
                 saved_into: None,
                 placed: Some(placed),
+            }),
+            writer,
+        },
+        Ok(None) => match writer {
+            Some(writer) => settle_outcome(settle_bare_keychain_item(source, writer), writer),
+            None => BareItemOutcome::Settled {
+                settled: Ok(crate::claude::BareItemSettled::default()),
+                writer: None,
             },
-        )),
-        None => settle_bare_keychain_item(source, writer),
-    }))
+        },
+        Err(e) => BareItemOutcome::Settled {
+            settled: Err(e),
+            writer: None,
+        },
+    }
 }
 
 /// Complete a switch on the UI thread: divergence guard, relink via
@@ -20686,7 +21612,7 @@ fn settle_after_save(
 fn finalize_switch(
     app: &mut App,
     name: &ProfileName,
-    placed: Option<[u8; 32]>,
+    grant: BareItemGrant,
     gated: bool,
     queued: bool,
 ) {
@@ -20713,7 +21639,7 @@ fn finalize_switch(
         prompt_divergence(app, active.to_string(), "switching");
         return;
     }
-    let _placed = enter_bare_item_placement(placed);
+    let _placed = enter_bare_item_placement(grant);
     let result = switch_profile_gated(&app.config, name, gated);
     clear_activity(&app.activity, name);
     match result {
@@ -20804,6 +21730,33 @@ fn log_switch_off(app: &App, left: Option<&ProfileName>) {
 /// divergence guard: an unsaved `/login` must be resolved before clearing live
 /// credentials. No HTTP.
 fn perform_switch_off(app: &mut App) {
+    perform_switch_off_flagged(app, false);
+}
+
+/// The wrap-off drain's switch-off, queued by nobody at the keyboard: a
+/// refusal of its last attempt stands while the live login matches what the
+/// refusal saw — the route carries one writer, so the latch re-checks its
+/// fingerprint alone. A latched re-queue spawns a probe while none is in
+/// flight — the one probe's worker reads the item's modified time, so a
+/// latched re-queue costs one attribute read only when it spawns one; the
+/// probe's answer clears the latch once the modified time moved, and the
+/// next re-queue runs this dispatch again.
+fn perform_switch_off_unattended(app: &mut App) {
+    let latched = app
+        .switch_off_unread_item_refusal
+        .as_ref()
+        .is_some_and(|refusal| refusal.fingerprint == live_creds_fingerprint());
+    if latched {
+        if !app.switch_off_probe_in_flight {
+            app.switch_off_probe_in_flight = true;
+            spawn_unread_item_probe(app, BareItemWrite::SwitchOff);
+        }
+        return;
+    }
+    perform_switch_off_flagged(app, true);
+}
+
+fn perform_switch_off_flagged(app: &mut App, unattended: bool) {
     let Some(active) = Option::clone(&app.config().state.active_profile) else {
         return;
     };
@@ -20811,7 +21764,7 @@ fn perform_switch_off(app: &mut App) {
         prompt_divergence(app, active.to_string(), "switching off");
         return;
     }
-    let Some(_placed) = bare_item_gate(app, BareItemWrite::SwitchOff) else {
+    let Some(_placed) = bare_item_gate(app, BareItemWrite::SwitchOff, unattended) else {
         return;
     };
     let result = switch_off(&app.config);
@@ -20867,14 +21820,7 @@ fn snapshot_or_toast(app: &mut App, snapshot: Result<CaptureSnapshot>) -> Option
         }
     };
     if snapshot_is_empty(&snapshot) {
-        // The Keychain caveat only makes sense on macOS, where a live login can
-        // hide in the Keychain clauth doesn't read; elsewhere it's noise.
-        let msg = if cfg!(target_os = "macos") {
-            "no live login found\nnothing to capture (macos keychain isn't supported yet)"
-        } else {
-            "no live login found\nnothing to capture"
-        };
-        app.toast(ToastKind::Danger, msg);
+        app.toast(ToastKind::Danger, "no live login found\nnothing to capture");
         return None;
     }
     Some(snapshot)
@@ -20918,9 +21864,9 @@ fn drain_capture_login(app: &mut App) {
 fn land_capture_login(app: &mut App, snapshot: Result<CaptureSnapshot>) {
     // The row only renders on the `+ new` form, where a draft is always
     // open; the empty and owned states are what HIDE it, so hitting one
-    // here means the live login moved since the flag was computed.
+    // here means the live login moved since the flag was computed. A failed
+    // Keychain read lands here too, and the row stays up for its login.
     let Some(snapshot) = snapshot_or_toast(app, snapshot) else {
-        // The login emptied since the flag was computed; drop the row.
         app.refresh_unsaved_live_login();
         return;
     };
@@ -20973,16 +21919,47 @@ fn spawn_capture_probe(
         .map(|oauth| oauth.access_token.clone())
         .unwrap_or_default();
     let tx = app.capture_probe_tx.clone();
+    let pending = Arc::clone(&app.capture_probes_pending);
+    pending.fetch_add(1, Ordering::AcqRel);
     spawn_worker(move || {
+        // The worker keeps the count only until it hands the answer over: an
+        // unwind before the send still drops it, while a sent answer is
+        // counted down by the drain that receives it, never early.
+        let mut counted = CaptureProbeGuard::new(pending);
         let uuid = crate::usage::fetch_account_uuid(&access_token);
-        let _ = tx.send(CaptureProbeAnswer {
+        let sent = tx.send(CaptureProbeAnswer {
             matched,
             profile,
             snapshot: Box::new(snapshot),
             origin,
             uuid,
         });
+        if sent.is_ok() {
+            counted.disarm();
+        }
     });
+}
+
+/// One running capture probe; decrements the count on drop, panic included,
+/// unless the answer reached the channel — its receive is the drain's.
+struct CaptureProbeGuard(Option<Arc<AtomicUsize>>);
+
+impl CaptureProbeGuard {
+    fn new(pending: Arc<AtomicUsize>) -> Self {
+        Self(Some(pending))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CaptureProbeGuard {
+    fn drop(&mut self) {
+        if let Some(pending) = &self.0 {
+            pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 /// Open [`Modal::CaptureOwner`] about `matched` on the account `profile` the
@@ -21019,6 +21996,8 @@ pub(crate) fn drain_capture_probe(app: &mut App) {
         let Ok(answer) = app.capture_probe_rx.try_recv() else {
             return;
         };
+        // The count follows the answer, not the worker: this tick received it.
+        app.capture_probes_pending.fetch_sub(1, Ordering::AcqRel);
         if !app.exit_wait {
             land_capture_probe(app, answer);
         }
@@ -21823,6 +22802,8 @@ fn toggle_reduce_motion(app: &mut App) {
 fn cycle_divergence_default(app: &mut App) {
     let next = next_divergence_default(app.config().state.default_divergence);
     app.save_state_delta(|s, _held| s.default_divergence = next);
+    // The standing banner has only had the old default's go at this login.
+    app.divergence_pending = None;
     app.apply_forgets();
 }
 
@@ -23503,6 +24484,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
         Modal::BareItemOwner(_) => handle_bare_item_owner_key(app, key),
         Modal::CaptureOwner(_) => handle_capture_owner_key(app, key),
         Modal::TranscriptCleanup(_) => handle_transcript_cleanup_key(app, key),
+        Modal::UnsavedLogin(_) => handle_unsaved_login_key(app, key),
     }
 }
 
@@ -26791,7 +27773,8 @@ fn perform_clear_session_token(app: &mut App, name: &ProfileName) {
     // it settles before anything is cleared: a held clear has changed nothing.
     let relinks = active_profile_on_disk(name, &app.config);
     let _placed = if relinks {
-        let Some(placed) = bare_item_gate(app, BareItemWrite::ClearSessionToken(name.clone()))
+        let Some(placed) =
+            bare_item_gate(app, BareItemWrite::ClearSessionToken(name.clone()), false)
         else {
             return;
         };
@@ -28905,7 +29888,7 @@ fn commit_rename(app: &mut App) -> bool {
     // Renaming the active profile relinks the live slot. A held rename keeps
     // the field open; the settle's answer commits it again.
     let _placed = if app.config().is_active(&old_pn) {
-        let Some(placed) = bare_item_gate(app, BareItemWrite::Rename) else {
+        let Some(placed) = bare_item_gate(app, BareItemWrite::Rename, false) else {
             return false;
         };
         Some(placed)
@@ -29101,17 +30084,25 @@ fn commit_new_account(app: &mut App) {
     }
     // A fresh login becomes the active one when none is, linking the live
     // slot. Settled before the gateway mint below, so a held create has
-    // minted nothing. A captured live login needs no settle: the capture
-    // saves the very login the item holds.
-    let _placed = if matches!(captured, Some(DraftLogin::Mint(_)))
-        && app.config().state.active_profile.is_none()
-    {
-        let Some(placed) = bare_item_gate(app, BareItemWrite::NewAccount) else {
-            return;
-        };
-        Some(placed)
-    } else {
-        None
+    // minted nothing. A captured login needs no owner found, the capture
+    // saving the very login the item holds, but its install still needs an
+    // item that reads; a captured endpoint installs nothing.
+    let settles = match &captured {
+        Some(DraftLogin::Mint(_)) => Some(BareItemWrite::NewAccount),
+        Some(DraftLogin::LiveLogin(snapshot)) if capture_needs_item_read(snapshot) => {
+            Some(BareItemWrite::NewCapturedAccount)
+        }
+        _ => None,
+    }
+    .filter(|_| app.config().state.active_profile.is_none());
+    let _placed = match settles {
+        Some(write) => {
+            let Some(placed) = bare_item_gate(app, write, false) else {
+                return;
+            };
+            Some(placed)
+        }
+        None => None,
     };
     // Mint before the create, under C1's one-save guard; a refusal keeps the
     // form open. The token never reaches a toast, a buffer or a log line.
@@ -29271,6 +30262,17 @@ fn commit_new_account(app: &mut App) {
 }
 
 fn perform_delete(app: &mut App, name: &ProfileName) {
+    delete_answered(app, name, UnsavedLoginAnswer::Unasked);
+}
+
+/// The delete past whatever `answer` says about an unsaved live login: with
+/// nothing asked, a delete of the active account that would remove one asks
+/// first ([`Modal::UnsavedLogin`]), before any other question it raises.
+fn delete_answered(app: &mut App, name: &ProfileName, answer: UnsavedLoginAnswer) {
+    if answer == UnsavedLoginAnswer::Unasked && removes_unsaved_live_login(app, name) {
+        open_unsaved_login_question(app, name, UnsavedLoginOp::Delete);
+        return;
+    }
     // The unforced guard in `delete_profile_taking_config` refuses a live-session profile,
     // which would otherwise dead-end the TUI on a danger toast with no way
     // forward. Confirm the deauth risk instead of attempting (and failing)
@@ -29285,11 +30287,182 @@ fn perform_delete(app: &mut App, name: &ProfileName) {
             ),
             choice: false,
             scroll: ConfirmScroll::default(),
-            on_confirm: ConfirmAction::DeleteLiveSession(name.to_string()),
+            on_confirm: ConfirmAction::DeleteLiveSession(name.to_string(), answer),
         }));
         return;
     }
-    finish_delete(app, name, false);
+    finish_delete(app, name, false, answer);
+}
+
+/// Whether removing `name`'s live link would remove a login no account
+/// stores: `name` is the active account and the live file holds one. A read
+/// error asks nothing here; the operation's hold reads again and fails closed.
+fn removes_unsaved_live_login(app: &App, name: &ProfileName) -> bool {
+    app.config().is_active(name) && crate::claude::live_login_would_be_lost(name).unwrap_or(false)
+}
+
+/// Open [`Modal::UnsavedLogin`] about `op` on `name` at once, with the live
+/// address blank: `/profile` is a network call, so the live login's own probe
+/// runs on a worker and lands through [`drain_unsaved_login_probe`].
+fn open_unsaved_login_question(app: &mut App, name: &ProfileName, op: UnsavedLoginOp) {
+    let live_file = crate::claude::read_live_login_file();
+    let live_file_seen = live_file.fingerprint;
+    let live = live_file.creds;
+    let seen = creds_fingerprint(live.as_ref());
+    app.unsaved_login_probe = app.unsaved_login_probe.wrapping_add(1);
+    let probe = app.unsaved_login_probe;
+    let answer = UnsavedLoginProbeGuard {
+        tx: app.unsaved_login_probe_tx.clone(),
+        probe: Some(probe),
+    };
+    #[cfg(test)]
+    let panic_plant = UNSAVED_LOGIN_PROBE_PANICS.with(std::cell::Cell::get);
+    spawn_worker(move || {
+        #[cfg(test)]
+        assert!(!panic_plant, "test seam: the live-email probe panicked");
+        answer.send(crate::actions::live_login_email(live.as_ref()));
+    });
+    let account_email = crate::actions::cached_account_email(name);
+    app.open_modal(Modal::UnsavedLogin(UnsavedLoginForm::new(
+        name.clone(),
+        op,
+        seen,
+        live_file_seen,
+        probe,
+        account_email,
+    )));
+}
+
+/// A live-address probe's answer for its [`Modal::UnsavedLogin`]. Dropped
+/// unsent, as a panicked worker drops it, it answers `None`, so the live row
+/// reads `unknown` rather than staying blank for the question's whole life.
+struct UnsavedLoginProbeGuard {
+    tx: std::sync::mpsc::Sender<(u64, Option<String>)>,
+    probe: Option<u64>,
+}
+
+impl UnsavedLoginProbeGuard {
+    fn send(mut self, email: Option<String>) {
+        if let Some(probe) = self.probe.take() {
+            drop(self.tx.send((probe, email)));
+        }
+    }
+}
+
+impl Drop for UnsavedLoginProbeGuard {
+    fn drop(&mut self) {
+        if let Some(probe) = self.probe.take() {
+            drop(self.tx.send((probe, None)));
+        }
+    }
+}
+
+/// Fill each open [`Modal::UnsavedLogin`]'s live address from the probe that
+/// answers it; an answer for a question already closed is dropped.
+pub(crate) fn drain_unsaved_login_probe(app: &mut App) {
+    while let Ok((probe, email)) = app.unsaved_login_probe_rx.try_recv() {
+        for modal in &mut app.modals {
+            if let Modal::UnsavedLogin(form) = modal
+                && form.probe == probe
+            {
+                form.live_email = LiveEmail::Landed(email.clone());
+            }
+        }
+    }
+}
+
+/// [`Modal::UnsavedLogin`]: `↑`/`↓` pick (wrapping), `↵` answers the picked
+/// choice, `esc`/`q` cancel.
+fn handle_unsaved_login_key(app: &mut App, key: KeyEvent) {
+    let Some(Modal::UnsavedLogin(form)) = app.modals.last_mut() else {
+        return;
+    };
+    let last = UnsavedLoginChoice::ALL.len() - 1;
+    let choice = match key.code {
+        KeyCode::Up => {
+            form.cursor = if form.cursor == 0 {
+                last
+            } else {
+                form.cursor - 1
+            };
+            return;
+        }
+        KeyCode::Down => {
+            form.cursor = if form.cursor >= last {
+                0
+            } else {
+                form.cursor + 1
+            };
+            return;
+        }
+        KeyCode::Enter => UnsavedLoginChoice::ALL[form.cursor.min(last)],
+        KeyCode::Esc | KeyCode::Char('q') => UnsavedLoginChoice::Cancel,
+        _ => return,
+    };
+    let Some(Modal::UnsavedLogin(form)) = app.pop_modal() else {
+        return;
+    };
+    let UnsavedLoginForm {
+        name,
+        op,
+        seen,
+        live_file,
+        ..
+    } = form;
+    match choice {
+        UnsavedLoginChoice::Cancel => {}
+        UnsavedLoginChoice::Anyway => {
+            continue_unsaved_login_op(app, &name, op, UnsavedLoginAnswer::Discard(live_file));
+        }
+        UnsavedLoginChoice::SaveElsewhere => {
+            app.unsaved_login_resume = Some(UnsavedLoginResume {
+                name: name.clone(),
+                op,
+            });
+            open_divergence_target_picker(app, name.as_str(), seen);
+        }
+    }
+}
+
+/// Run `op` on `name` with `answer`.
+fn continue_unsaved_login_op(
+    app: &mut App,
+    name: &ProfileName,
+    op: UnsavedLoginOp,
+    answer: UnsavedLoginAnswer,
+) {
+    match op {
+        UnsavedLoginOp::Delete => delete_answered(app, name, answer),
+        UnsavedLoginOp::LogOut => log_out(app, name, answer),
+    }
+}
+
+/// A divergence save from `from` landed: the operation its question held goes
+/// on, asking again only if the live login is still one no account stores.
+fn resume_after_unsaved_login_save(app: &mut App, from: Option<&str>) {
+    let Some(from) = from else {
+        return;
+    };
+    if app
+        .unsaved_login_resume
+        .as_ref()
+        .is_some_and(|resume| resume.name.as_str() == from)
+        && let Some(resume) = app.unsaved_login_resume.take()
+    {
+        continue_unsaved_login_op(app, &resume.name, resume.op, UnsavedLoginAnswer::Unasked);
+    }
+}
+
+/// Drop a held operation whose save flow ended without a save: no modal of
+/// that flow is open and no capture probe or Keychain check it waits on runs.
+fn drop_ended_unsaved_login_resume(app: &mut App) {
+    if app.unsaved_login_resume.is_some()
+        && app.modals.is_empty()
+        && app.capture_probes_pending.load(Ordering::Acquire) == 0
+        && app.bare_item_checks.load(Ordering::Acquire) == 0
+    {
+        app.unsaved_login_resume = None;
+    }
 }
 
 /// How a delete worker ended.
@@ -29311,7 +30484,8 @@ enum DeleteRan {
 /// Run the delete on a worker: its rescue walks the account's dead runtime
 /// trees and can wait on another process's rescue lock, and the UI thread
 /// waits on neither. The outcome lands through [`drain_profile_delete`].
-fn finish_delete(app: &mut App, name: &ProfileName, force: bool) {
+/// `answer` is what the user said about an unsaved live login.
+fn finish_delete(app: &mut App, name: &ProfileName, force: bool, answer: UnsavedLoginAnswer) {
     if app.deleting.is_some() {
         app.toast(
             ToastKind::Info,
@@ -29334,6 +30508,7 @@ fn finish_delete(app: &mut App, name: &ProfileName, force: bool) {
             &BareItemWrite::Delete {
                 name: name.clone(),
                 force,
+                answer,
             },
         )
     } else {
@@ -29360,51 +30535,84 @@ fn finish_delete(app: &mut App, name: &ProfileName, force: bool) {
             // too. A login only the user can place holds the delete until
             // they answer; a resumed delete takes their answer instead.
             let _placed = if App::lock_config(&config).is_active(&name) {
-                let placed = match ready {
-                    Some(placed) => placed,
+                let grant: BareItemGrant = match ready {
+                    Some(grant) => grant,
                     None => {
-                        // A panicking settle fails as a settle, so the toast
-                        // says what every other bare-item worker's does.
-                        let settle = catch_unwind(AssertUnwindSafe(|| {
-                            settle_bare_keychain_item(
+                        // A panicking settle or cover fails as a settle, so the
+                        // toast says what every other bare-item worker's does.
+                        let step = catch_unwind(AssertUnwindSafe(|| {
+                            // The drain shows a delete error's outer link alone,
+                            // and a settle's cause sits below it.
+                            let settle = settle_bare_keychain_item(
                                 source,
-                                crate::claude::BareItemWriter::SignOut,
+                                crate::claude::BareItemWriter::SignOutOnly,
                             )
-                        }))
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!(WORKER_PANICKED)));
-                        // The check ends with the settle, not with the
-                        // delete's own rescue walk after it.
-                        drop(check);
-                        // The drain shows a delete error's outer link alone,
-                        // and a settle's cause sits below it.
-                        match settle.map_err(|e| anyhow::anyhow!("{e:#}"))? {
-                            crate::claude::BareItemSettle::Settled(settled) => {
-                                if let Some(notice) = &settled.notice {
-                                    post_bare_item_notice(
-                                        &bare_item_tx,
-                                        &BareItemWrite::Delete {
-                                            name: name.clone(),
-                                            force,
-                                        },
-                                        notice,
-                                    );
+                            .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+                            match settle {
+                                crate::claude::BareItemSettle::Settled(settled) => {
+                                    if let Some(notice) = &settled.notice {
+                                        post_bare_item_notice(
+                                            &bare_item_tx,
+                                            &BareItemWrite::Delete {
+                                                name: name.clone(),
+                                                force,
+                                                answer,
+                                            },
+                                            notice,
+                                        );
+                                    }
+                                    Ok(Some(BareItemGrant {
+                                        placed: settled.placed,
+                                        writer: crate::claude::BareItemWriter::SignOutOnly,
+                                        ..BareItemGrant::default()
+                                    }))
                                 }
-                                settled.placed
+                                crate::claude::BareItemSettle::NeedsChoice(unplaced) => {
+                                    match crate::actions::discard_answer_item_cover(
+                                        answer,
+                                        &unplaced,
+                                        || {
+                                            let source = source?;
+                                            (source.read)()
+                                        },
+                                    ) {
+                                        crate::actions::DiscardItemCover::Covered(placed) => {
+                                            Ok(Some(BareItemGrant {
+                                                placed,
+                                                writer: crate::claude::BareItemWriter::SignOutOnly,
+                                                ..BareItemGrant::default()
+                                            }))
+                                        }
+                                        crate::actions::DiscardItemCover::Uncovered => {
+                                            drop(bare_item_tx.send(BareItemAnswer {
+                                                write: BareItemWrite::Delete {
+                                                    name: name.clone(),
+                                                    force,
+                                                    answer,
+                                                },
+                                                outcome: BareItemOutcome::NeedsChoice {
+                                                    unplaced,
+                                                    writer:
+                                                        crate::claude::BareItemWriter::SignOutOnly,
+                                                },
+                                            }));
+                                            Ok(None)
+                                        }
+                                    }
+                                }
                             }
-                            held @ crate::claude::BareItemSettle::NeedsChoice(_) => {
-                                let _ = bare_item_tx.send(BareItemAnswer {
-                                    write: BareItemWrite::Delete {
-                                        name: name.clone(),
-                                        force,
-                                    },
-                                    outcome: BareItemOutcome::Settled(Ok(held)),
-                                });
-                                return Ok(DeleteRan::Held);
-                            }
-                        }
+                        }))
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!(WORKER_PANICKED)))?;
+                        // The check ends with the settle and the cover's read,
+                        // not with the delete's own rescue walk after it.
+                        drop(check);
+                        let Some(grant) = step else {
+                            return Ok(DeleteRan::Held);
+                        };
+                        grant
                     }
                 };
-                Some(enter_bare_item_placement(placed))
+                Some(enter_bare_item_placement(grant))
             } else {
                 None
             };
@@ -29418,6 +30626,7 @@ fn finish_delete(app: &mut App, name: &ProfileName, force: bool) {
                         force,
                         false,
                         &rotation,
+                        answer,
                     )
                 })
                 .map(|()| DeleteRan::Deleted)
@@ -29461,6 +30670,33 @@ impl DeleteWorkerPanics {
 impl Drop for DeleteWorkerPanics {
     fn drop(&mut self) {
         DELETE_WORKER_PANICS.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by [`UnsavedLoginProbePanics`]: a live-email probe started on this
+    /// thread hands its worker a panic before the probe answers.
+    static UNSAVED_LOGIN_PROBE_PANICS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Makes every live-email probe worker started on the calling thread panic
+/// until dropped.
+#[cfg(test)]
+pub(crate) struct UnsavedLoginProbePanics(bool);
+
+#[cfg(test)]
+impl UnsavedLoginProbePanics {
+    pub(crate) fn set() -> Self {
+        Self(UNSAVED_LOGIN_PROBE_PANICS.with(|c| c.replace(true)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for UnsavedLoginProbePanics {
+    fn drop(&mut self) {
+        UNSAVED_LOGIN_PROBE_PANICS.with(|c| c.set(self.0));
     }
 }
 
@@ -29562,7 +30798,7 @@ fn start_rolling_switch(app: &mut App, name: &ProfileName) {
             // holds the switch until they answer, and a resumed switch takes
             // their answer instead.
             let _placed = match ready {
-                Some(placed) => Some(enter_bare_item_placement(placed)),
+                Some(grant) => Some(enter_bare_item_placement(grant)),
                 None if settling => {
                     // A panicking settle fails as a settle, so the toast
                     // says what every other bare-item worker's does.
@@ -29576,13 +30812,19 @@ fn start_rolling_switch(app: &mut App, name: &ProfileName) {
                     match settle.map_err(|e| anyhow::anyhow!("{e:#}")) {
                         Ok(crate::claude::BareItemSettle::Settled(settled)) => {
                             settle_saved_into = settled.saved_into;
-                            Some(enter_bare_item_placement(settled.placed))
+                            Some(enter_bare_item_placement(BareItemGrant {
+                                placed: settled.placed,
+                                ..BareItemGrant::default()
+                            }))
                         }
-                        Ok(held @ crate::claude::BareItemSettle::NeedsChoice(_)) => {
-                            let _ = bare_item_tx.send(BareItemAnswer {
+                        Ok(crate::claude::BareItemSettle::NeedsChoice(unplaced)) => {
+                            drop(bare_item_tx.send(BareItemAnswer {
                                 write: BareItemWrite::UseRollingToken(name.clone()),
-                                outcome: BareItemOutcome::Settled(Ok(held)),
-                            });
+                                outcome: BareItemOutcome::NeedsChoice {
+                                    unplaced,
+                                    writer: crate::claude::BareItemWriter::Switch,
+                                },
+                            }));
                             return Ok(RollingSwitchRan::Held {
                                 quarantined_misfill: pre.quarantined_misfill,
                             });
@@ -29887,6 +31129,11 @@ pub(crate) fn drain_profile_delete(app: &mut App) {
                 }
                 app.toast(ToastKind::Success, format!("deleted '{name}'"));
             }
+            // A login landed after the question, or with none asked: ask
+            // about it.
+            DeleteResult::Ran(name, Err(e)) if e.downcast_ref::<UnsavedLiveLogin>().is_some() => {
+                open_unsaved_login_question(app, &name, UnsavedLoginOp::Delete);
+            }
             DeleteResult::Ran(_, Err(e)) => {
                 app.toast(
                     ToastKind::Danger,
@@ -30186,7 +31433,9 @@ fn handle_name_prompt_key(app: &mut App, key: KeyEvent) {
                     if let Err(e) = result {
                         // The prompt stays open on its own login for another name.
                         app.bare_item_naming = Some(naming);
-                        app.toast(ToastKind::Danger, escape_control(&format!("{e:#}")));
+                        let detail =
+                            first_account_refusal_text(&e).unwrap_or_else(|| format!("{e:#}"));
+                        app.toast(ToastKind::Danger, escape_control(&detail));
                         return;
                     }
                     let write = naming.write;
@@ -30196,7 +31445,7 @@ fn handle_name_prompt_key(app: &mut App, key: KeyEvent) {
                     app.refresh_unsaved_live_login();
                     app.toast(ToastKind::Success, format!("captured '{name}'"));
                     // The login is saved: settle again before the held write.
-                    spawn_bare_item_settle(app, write);
+                    spawn_bare_item_settle(app, write, false);
                 }
             }
         }
@@ -32079,8 +33328,9 @@ fn land_adopted_divergence(
 }
 
 /// Replace `name`'s login with `snapshot` (a capture the name prompt collided
-/// on, or a `save into` its account id matched), landing only while `name`
-/// still holds `account`; from a divergence about `from_divergence`, only
+/// on, a `save into` its account id matched, or a re-login's confirm), landing
+/// only while `name` still holds `account`; from a divergence about
+/// `from_divergence`, only
 /// while that divergence stands. `copy` words the outcome's toasts.
 fn run_capture_overwrite(
     app: &mut App,
@@ -32118,6 +33368,7 @@ fn run_capture_overwrite(
                 from_divergence: from_divergence.clone(),
                 copy,
             },
+            false,
         ) else {
             return;
         };
@@ -32197,6 +33448,7 @@ fn run_capture_overwrite(
                 app.refresh_unsaved_live_login();
             }
             app.toast(ToastKind::Success, copy.success(&name));
+            resume_after_unsaved_login_save(app, from_divergence.as_deref());
         }
         Err(e) => match chain_held_skipped(copy.verb(), &e) {
             Some(skipped) => app.toast(ToastKind::Warning, skipped),
@@ -32209,6 +33461,70 @@ fn run_capture_overwrite(
                 ),
             ),
         },
+    }
+}
+
+/// Setup's `log out` past whatever `answer` says about an unsaved live login.
+/// OAuth accounts drop the whole login; API accounts drop only the api key,
+/// keeping the base-url shell and the live file. So do proxy accounts, whose
+/// stored chain stays. With nothing asked, an OAuth log out of the active
+/// account that would remove a login no account stores asks first
+/// ([`Modal::UnsavedLogin`]), before the bare-item settle.
+fn log_out(app: &mut App, name: &ProfileName, answer: UnsavedLoginAnswer) {
+    let is_oauth = app
+        .config()
+        .find(name)
+        .is_none_or(crate::profile::Profile::login_is_oauth)
+        && crate::profile::stored_proxy_claim_failing_closed(name)
+            == crate::profile::ProxyClaim::None;
+    if is_oauth && answer == UnsavedLoginAnswer::Unasked && removes_unsaved_live_login(app, name) {
+        open_unsaved_login_question(app, name, UnsavedLoginOp::LogOut);
+        return;
+    }
+    // Logging the active profile out signs the live slot out.
+    let _placed = if app.config().is_active(name) {
+        let Some(placed) = bare_item_gate(
+            app,
+            BareItemWrite::BlankCredentials(name.clone(), answer),
+            false,
+        ) else {
+            return;
+        };
+        Some(placed)
+    } else {
+        None
+    };
+    let result = {
+        let mut cfg = app.config();
+        if is_oauth {
+            clear_profile_credentials(&mut cfg, name, answer)
+        } else {
+            clear_profile_api_key(&mut cfg, name)
+        }
+    };
+    match result {
+        Ok(()) => {
+            app.refresh_tokens();
+            // No leg ever fetches a keyless profile, so a stale
+            // `[ key rejected ]` verdict would render forever — the drain
+            // forgets the changed provider half with the credential.
+            app.apply_forgets();
+            app.refresh_unsaved_live_login();
+            app.toast(ToastKind::Success, format!("logged out of '{name}'"));
+        }
+        // A login landed after the question, or with none asked: ask about it.
+        Err(e) if e.downcast_ref::<UnsavedLiveLogin>().is_some() => {
+            open_unsaved_login_question(app, name, UnsavedLoginOp::LogOut);
+        }
+        Err(e) => {
+            app.toast(
+                ToastKind::Danger,
+                format!(
+                    "log out failed\n{}",
+                    escape_control(&error_toast_detail(&e))
+                ),
+            );
+        }
     }
 }
 
@@ -32252,6 +33568,7 @@ fn run_confirm_action(app: &mut App, action: ConfirmAction) {
                     account: account.clone(),
                     from: from.clone(),
                 },
+                false,
             ) else {
                 return;
             };
@@ -32327,6 +33644,7 @@ fn run_confirm_action(app: &mut App, action: ConfirmAction) {
                         ToastKind::Success,
                         format!("saved the login into '{name}', now active"),
                     );
+                    resume_after_unsaved_login_save(app, Some(from.as_str()));
                 }
                 Err(e) => app.toast(
                     ToastKind::Danger,
@@ -32538,53 +33856,7 @@ fn run_confirm_action(app: &mut App, action: ConfirmAction) {
             }
         }
         ConfirmAction::BlankCredentials(name) => {
-            let name = ProfileName::from(name);
-            // Logging the active profile out signs the live slot out.
-            let _placed = if app.config().is_active(&name) {
-                let Some(placed) =
-                    bare_item_gate(app, BareItemWrite::BlankCredentials(name.to_string()))
-                else {
-                    return;
-                };
-                Some(placed)
-            } else {
-                None
-            };
-            let result = {
-                let mut cfg = app.config();
-                // OAuth accounts drop the whole login; API accounts drop only
-                // the api key, keeping the base-url shell. So do proxy accounts,
-                // whose stored chain stays.
-                let is_oauth = cfg.find(&name).map(|p| p.login_is_oauth()).unwrap_or(true)
-                    && crate::profile::stored_proxy_claim_failing_closed(&name)
-                        == crate::profile::ProxyClaim::None;
-                if is_oauth {
-                    clear_profile_credentials(&mut cfg, &name)
-                } else {
-                    clear_profile_api_key(&mut cfg, &name)
-                }
-            };
-            match result {
-                Ok(()) => {
-                    app.refresh_tokens();
-                    // No leg ever fetches a keyless profile, so a stale
-                    // `[ key rejected ]` verdict would render forever — the
-                    // drain forgets the changed provider half with the
-                    // credential.
-                    app.apply_forgets();
-                    app.refresh_unsaved_live_login();
-                    app.toast(ToastKind::Success, format!("logged out of '{name}'"));
-                }
-                Err(e) => {
-                    app.toast(
-                        ToastKind::Danger,
-                        format!(
-                            "log out failed\n{}",
-                            escape_control(&error_toast_detail(&e))
-                        ),
-                    );
-                }
-            }
+            log_out(app, &ProfileName::from(name), UnsavedLoginAnswer::Unasked);
         }
         ConfirmAction::RestartLogin(name, is_new) => start_login(app, name, is_new),
         ConfirmAction::CaptureOverMintStash(snapshot) => {
@@ -32602,8 +33874,8 @@ fn run_confirm_action(app: &mut App, action: ConfirmAction) {
             cancel_staged_new_login(app);
             set_account_type(app, next);
         }
-        ConfirmAction::DeleteLiveSession(name) => {
-            finish_delete(app, &ProfileName::from(name), true)
+        ConfirmAction::DeleteLiveSession(name, answer) => {
+            finish_delete(app, &ProfileName::from(name), true, answer);
         }
         ConfirmAction::AddChainCandidate(name) => commit_chain_add(app, &ProfileName::from(name)),
         ConfirmAction::OverwritePreset(preset, source) => save_preset_from(app, &source, &preset),
@@ -32858,6 +34130,18 @@ fn handle_divergence_key(app: &mut App, key: KeyEvent) {
 /// as `seen` (its fingerprint): every capture, relink or drop the answer makes
 /// is of that login only.
 fn run_divergence_choice(app: &mut App, active: &str, choice: DivergenceChoice, seen: Option<u64>) {
+    run_divergence_answer(app, active, choice, seen, false);
+}
+
+/// [`run_divergence_choice`], `unattended` when a configured default gave the
+/// answer and no key is there to take a question.
+fn run_divergence_answer(
+    app: &mut App,
+    active: &str,
+    choice: DivergenceChoice,
+    seen: Option<u64>,
+    unattended: bool,
+) {
     match choice {
         DivergenceChoice::Overwrite => {
             if relogin_refused_off_proxy(app, active) {
@@ -32873,11 +34157,18 @@ fn run_divergence_choice(app: &mut App, active: &str, choice: DivergenceChoice, 
             #[cfg(test)]
             crate::testutil::switch_race_seam::run();
             // The relink below replaces the bare item: settled before the
-            // snapshot, so a held overwrite has changed nothing.
-            let Some(_placed) = bare_item_gate(
-                app,
-                BareItemWrite::DivergenceOverwrite(active.to_string(), seen),
-            ) else {
+            // snapshot, so a held overwrite has changed nothing. A logged-out
+            // shell holds no login to capture, so its overwrite is a relink.
+            let write = if live_credentials_are_shell() {
+                BareItemWrite::ShellHeal {
+                    active: active.to_string(),
+                    seen,
+                    unattended,
+                }
+            } else {
+                BareItemWrite::DivergenceOverwrite(active.to_string(), seen)
+            };
+            let Some(_placed) = bare_item_gate(app, write, false) else {
                 return;
             };
             // The capture and the relink share one hold with the check that
@@ -32949,6 +34240,9 @@ fn run_divergence_choice(app: &mut App, active: &str, choice: DivergenceChoice, 
                 );
                 return;
             }
+            // Resolved: the banner must not paint until the next poll
+            // re-classifies.
+            app.divergence_pending = None;
             if let Some(owner) = saved_in {
                 // Nothing was saved into `active`, so no save is claimed and
                 // no quarantine lifts.
@@ -32996,11 +34290,12 @@ fn run_divergence_choice(app: &mut App, active: &str, choice: DivergenceChoice, 
 /// and relink `active`, in one hold with the check that disk still names
 /// `active` and the live login is still that one.
 fn run_discard_divergence(app: &mut App, active: &str, seen: Option<u64>) {
-    // Discarding drops the live file's login, never a Keychain login no store
-    // saved: the settle saves that into its owner first.
+    // Discarding drops the live file's login; a Keychain login no store saved
+    // goes first to its owner, where the settle can read it.
     let Some(_placed) = bare_item_gate(
         app,
         BareItemWrite::DiscardDivergence(active.to_string(), seen),
+        false,
     ) else {
         return;
     };
@@ -33477,6 +34772,7 @@ fn commit_capture_name(
                 snapshot: snapshot.clone(),
                 from_divergence: from_divergence.clone(),
             },
+            false,
         ) else {
             return;
         };
@@ -33542,6 +34838,7 @@ fn commit_capture_name(
             app.apply_forgets();
             app.refresh_unsaved_live_login();
             app.toast(ToastKind::Success, format!("captured '{name}'"));
+            resume_after_unsaved_login_save(app, from_divergence.as_deref());
         }
         Err(e) => match chain_held_skipped("capture", &e) {
             Some(skipped) => app.toast(ToastKind::Warning, skipped),
@@ -33983,6 +35280,7 @@ fn apply_login_snapshot(
                 account: account.clone(),
                 snapshot: Box::new(snapshot.clone()),
             },
+            false,
         ) else {
             return;
         };
@@ -34138,6 +35436,8 @@ pub(crate) fn on_tick(app: &mut App) {
     drain_unsaved_live_login(app);
     drain_capture_login(app);
     drain_capture_probe(app);
+    drain_unsaved_login_probe(app);
+    drop_ended_unsaved_login_resume(app);
 
     refresh_shunt_mark(app);
     if app.reload_if_state_changed() {
@@ -34247,9 +35547,7 @@ pub(crate) fn on_tick(app: &mut App) {
         } else {
             format!("auto-switching to '{name}'")
         };
-        app.toast(ToastKind::Warning, msg);
-        app.set_tab_activity(Tab::Overview, ToastKind::Warning);
-        perform_queued_switch(app, &name);
+        perform_queued_switch(app, &name, msg);
     }
 
     drain_pending_switch_off(app);
@@ -35400,8 +36698,13 @@ fn drain_switch_gates(app: &mut App) {
         if queued && !app.fetch_lease.fetches_here() {
             continue;
         }
-        let (gate, settled) = match gate {
-            SwitchGate::Gated { gate, settled } => (gate, settled),
+        let (gate, settled, replacing_unread, writer) = match gate {
+            SwitchGate::Gated {
+                gate,
+                settled,
+                replacing_unread,
+                writer,
+            } => (gate, settled, replacing_unread, writer),
             SwitchGate::Held(outcome) => {
                 if !app.exit_wait {
                     land_bare_item_outcome(app, BareItemWrite::Switch { name, queued }, outcome);
@@ -35413,11 +36716,16 @@ fn drain_switch_gates(app: &mut App) {
         if let Some(notice) = settled.notice {
             toast_bare_item_notice(app, notice);
         }
+        let grant = BareItemGrant {
+            placed: settled.placed,
+            replacing_unread,
+            writer,
+        };
         match gate {
-            oauth::AuthGate::Ready => finalize_switch(app, &name, settled.placed, true, queued),
+            oauth::AuthGate::Ready => finalize_switch(app, &name, grant, true, queued),
             oauth::AuthGate::Refreshed => {
                 app.refresh_tokens();
-                finalize_switch(app, &name, settled.placed, true, queued);
+                finalize_switch(app, &name, grant, true, queued);
             }
             oauth::AuthGate::Broken => app.toast(
                 ToastKind::Danger,
@@ -35462,7 +36770,7 @@ fn drain_pending_switch_off(app: &mut App) {
         if !app.fetch_lease.fetches_here() {
             return;
         }
-        perform_switch_off(app);
+        perform_switch_off_unattended(app);
     }
 }
 
@@ -35591,18 +36899,32 @@ fn reconcile_decision(app: &mut App, active: &ProfileName) -> DivergenceVerdict 
         classify_credentials_link(active).ok(),
         Some(LinkState::Diverged)
     ) {
-        app.divergence_pending = None; // resolved; a later divergence re-flags
+        // A refused adoption whose snapshot landed before its write's sink
+        // read failed classifies clean here (the store holds the live login):
+        // the refused notice stands until a person answers it or the login
+        // changes, the one way left to answer the refused write.
+        if !refused_for_live_login(app, active) {
+            app.divergence_pending = None; // resolved; a later divergence re-flags
+        }
         return DivergenceVerdict::Clean;
     }
     // A logged-out shell is nothing the poll must resolve: don't nag, and
     // never let a `default_divergence` Overwrite capture its blank tokens
-    // over the stored chain.
+    // over the stored chain. A heal the Keychain refused keeps its notice,
+    // the one way left to answer it.
     if live_credentials_are_shell() {
-        app.divergence_pending = None;
+        if !refused_for_live_login(app, active) {
+            app.divergence_pending = None;
+        }
         return DivergenceVerdict::Shell;
     }
     // First login on a credential-less profile: adopt silently, don't prompt.
+    // One the Keychain refused holds at its notice, one read and one toast for
+    // the login, however long the keychain stays shut.
     if is_first_login(active).unwrap_or(false) {
+        if refused_for_live_login(app, active) {
+            return DivergenceVerdict::Clean;
+        }
         // A proxy account never takes it: nothing is written, and the warning
         // goes out once per login, not once per poll. Read here first so a
         // poll over such an account takes no flock, and again in the adopt's
@@ -35638,6 +36960,9 @@ fn reconcile_decision(app: &mut App, active: &ProfileName) -> DivergenceVerdict 
                 app.toast(ToastKind::Success, format!("saved login into '{active}'"));
                 app.cue_mascot(mascot::Cue::LoginGained);
             }
+            Err(e) if crate::claude::is_bare_item_unread_refusal(&e) => {
+                refuse_unattended(app, active.as_str(), "adopt failed");
+            }
             Err(e) => app.toast(
                 ToastKind::Danger,
                 format!("adopt failed\n{}", escape_control(&error_toast_detail(&e))),
@@ -35654,16 +36979,29 @@ fn reconcile_decision(app: &mut App, active: &ProfileName) -> DivergenceVerdict 
     // half only: a login a sibling account stores is saved too, but it still
     // raises the banner naming that owner, whose "switch to it" is the
     // resolution (no default captures it, and a switch passes it as saved).
+    // A refused adoption whose snapshot landed before its write's sink read
+    // failed holds its notice here: the store holds the login now, and the
+    // notice is the one way left to answer the refused write.
     if crate::claude::live_login_in_own_store(active) {
-        app.divergence_pending = None;
+        if !refused_for_live_login(app, active) {
+            app.divergence_pending = None;
+        }
         return DivergenceVerdict::Clean;
     }
     DivergenceVerdict::NeedsPrompt
 }
 
-/// Apply the configured `default_divergence`, or flag the non-blocking banner
-/// when nothing is configured — the shared tail of the startup reconcile and the
-/// 1Hz poll.
+/// Whether a write nobody started for the live login on `active` was refused
+/// ([`DivergenceNotice::refused`]).
+fn refused_for_live_login(app: &App, active: &str) -> bool {
+    app.divergence_pending.as_ref().is_some_and(|notice| {
+        notice.refused && notice.active == active && notice.fingerprint == live_creds_fingerprint()
+    })
+}
+
+/// Flag the non-blocking banner, then apply the configured `default_divergence`
+/// to a login new to it — the shared tail of the startup reconcile and the 1Hz
+/// poll.
 ///
 /// The default is owner-gated: it may only resolve a login no stored SIBLING
 /// owns. Owner-blind, an `Overwrite`/`NewProfile` default captures a sibling
@@ -35674,39 +37012,42 @@ fn reconcile_decision(app: &mut App, active: &ProfileName) -> DivergenceVerdict 
 /// The banner is never a modal: the user opens the resolver with <kbd>d</kbd>
 /// when they want it, and any switch-shaped action raises it itself. Startup and
 /// the poll must never lock the TUI.
+///
+/// A default acts once per live login on an account: its banner stands through
+/// the attempt, so a default the Keychain refuses, or a prompt it opened and the user
+/// dismissed, costs one read and one toast, and the banner and <kbd>d</kbd>
+/// stay. A new login tries again.
 fn resolve_or_note_divergence(app: &mut App, active: &str) {
-    if note_divergence(app, active) {
-        return;
-    }
-    if let Some(choice) = startup_default(app, active) {
-        // The default IS the resolution, so drop the banner it would otherwise
-        // paint for the tick between resolving and the next poll's re-classify.
-        app.divergence_pending = None;
+    if note_divergence(app, active)
+        && let Some(choice) = startup_default(app, active)
+    {
         // No prompt waits here: the login the default resolves is the one live now.
-        run_divergence_choice(app, active, choice, live_creds_fingerprint());
+        run_divergence_answer(app, active, choice, live_creds_fingerprint(), true);
     }
 }
 
-/// Set/refresh the non-blocking divergence banner; returns whether a SIBLING
-/// profile owns the live login. The (local) owner lookup runs only when the live
-/// login actually changed — the fingerprint memo keeps the 1Hz poll to a single
-/// file read in the steady state.
+/// Set/refresh the non-blocking divergence banner; returns whether a default
+/// may act on the live login: it is new to the banner and no SIBLING profile
+/// owns it. The (local) owner lookup runs only when the live login actually
+/// changed — the fingerprint memo keeps the 1Hz poll to a single file read in
+/// the steady state.
 fn note_divergence(app: &mut App, active: &str) -> bool {
     let fingerprint = live_creds_fingerprint();
     if let Some(p) = &app.divergence_pending
         && p.active == active
         && p.fingerprint == fingerprint
     {
-        return p.sibling.is_some();
+        return false;
     }
     let sibling = live_login_sibling_owner(app, active);
-    let sibling_owned = sibling.is_some();
+    let unowned = sibling.is_none();
     app.divergence_pending = Some(DivergenceNotice {
         active: active.to_string(),
         sibling,
         fingerprint,
+        refused: false,
     });
-    sibling_owned
+    unowned
 }
 
 /// The stored profile other than `active` that owns the live login, if any.
@@ -35772,17 +37113,29 @@ pub(crate) static BARE_ITEM_PLACEMENTS: std::sync::Mutex<Option<BareItemPlacemen
     std::sync::Mutex::new(None);
 
 /// The item a test watches, and each placement entered while it does: the
-/// entering thread and whether the item could then be replaced there.
+/// entering thread, whether the item could then be replaced there, whether
+/// that placement held a replace permit, and the writer its refusal would
+/// name. Recorded only while a test holds the watch armed, so the probe never
+/// grows on its own.
 #[cfg(test)]
-pub(crate) type BareItemPlacements = (serde_json::Value, Vec<(std::thread::ThreadId, bool)>);
+pub(crate) type BareItemPlacements = (
+    serde_json::Value,
+    Vec<(std::thread::ThreadId, bool)>,
+    Vec<bool>,
+    Vec<crate::claude::BareItemWriter>,
+);
 
+/// Records into [`BARE_ITEM_PLACEMENTS`] while a test watches; nothing is
+/// recorded otherwise, so the probe costs a test nothing it does not ask for.
 #[cfg(test)]
 fn probe_bare_item_placement() {
     if let Ok(mut probe) = BARE_ITEM_PLACEMENTS.lock()
-        && let Some((item, seen)) = probe.as_mut()
+        && let Some((item, seen, permits, writers)) = probe.as_mut()
     {
         let replaceable = crate::claude::bare_item_may_be_replaced(item, None);
         seen.push((std::thread::current().id(), replaceable));
+        permits.push(crate::claude::bare_item_replacing_unread());
+        writers.push(crate::claude::bare_item_writer());
     }
 }
 
@@ -36050,7 +37403,7 @@ impl Shutdown {
         }
         {
             let mut cfg = App::lock_config(&self.config);
-            let _ = snapshot_active_credentials(&mut cfg);
+            log_refused_adoption(snapshot_active_credentials(&mut cfg));
         }
         let _ = detach_credentials_link();
     }

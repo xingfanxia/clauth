@@ -378,7 +378,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             profile,
             yes,
             force,
-        } => cmd_delete(&profile, yes, force),
+        } => report_delete_refusal(cmd_delete(&profile, yes, force)),
         Command::Rename { profile, new_name } => cmd_rename(&profile, &new_name),
         Command::Disable { profile, yes } => cmd_disable(&profile, yes),
         Command::StaticToken {
@@ -1094,7 +1094,8 @@ fn reauth_confirmed(input: &str) -> bool {
 /// OAuth reauth contract.
 fn confirm_reauth(prompt: &str) -> Result<bool> {
     use std::io::IsTerminal as _;
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+    // A test run from a shell has a terminal, and nobody at it.
+    if cfg!(test) || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Ok(true);
     }
     out!("{prompt}");
@@ -1544,6 +1545,10 @@ fn browser_fallback(url: &str) -> String {
 fn run_oauth(reauth: bool, target: &str) -> Result<actions::CaptureSnapshot> {
     use std::io::IsTerminal as _;
 
+    // A test past every settle stops here: no browser opens under a test.
+    if cfg!(test) {
+        anyhow::bail!("the browser would open for '{target}'");
+    }
     // CLI stderr: name the HTTP status too. This lands on the `errln!`
     // backstop below, a terminal with no companion log open, and a fresh login
     // failing on a 400 is the case that ruling exists for.
@@ -1629,22 +1634,31 @@ fn run_oauth(reauth: bool, target: &str) -> Result<actions::CaptureSnapshot> {
     Ok(snapshot)
 }
 
-/// macOS, CLI: when the command `writes` the bare Keychain item, settle it
-/// first ([`claude::settle_bare_keychain_item`]) and resolve the outcome
-/// through [`actions::bare_item_placement_for_cli`]; hold the placement
-/// until the write is done.
+/// macOS, CLI: settle the bare Keychain item for the command's write and
+/// resolve the outcome through [`actions::bare_item_placement_for_cli`];
+/// hold the placement until the write is done. `writer` is the write's
+/// settle writer: [`claude::sign_out_settle_writer`]'s or
+/// [`claude::leave_settle_writer`]'s verdict where the write's mirror arm
+/// decides between installing, signing the item out and leaving it (the
+/// reauth and clear routes), a fixed writer where the write always signs out
+/// (`clauth delete`) or installs (`clauth static-token`, a first account's
+/// browser login); `None` where the command writes no live slot, or the
+/// write's mirror arm leaves the item alone: there is nothing to settle.
+/// `answer` is what the caller was told about an unsaved live login (only
+/// `clauth delete` has one): a discard covering a readable item holding that
+/// same login lets the write go on with no item question.
 #[cfg(target_os = "macos")]
 fn settle_bare_item_for_cli(
     config: &mut AppConfig,
-    writes: bool,
-    writer: claude::BareItemWriter,
+    writer: Option<claude::BareItemWriter>,
+    answer: actions::UnsavedLoginAnswer,
 ) -> Result<Option<claude::BareItemPlacement>> {
-    if !writes {
+    let Some(writer) = writer else {
         return Ok(None);
-    }
+    };
     let settle =
         claude::settle_bare_keychain_item(writer).map_err(actions::report_failed_cli_settle)?;
-    actions::bare_item_placement_for_cli(config, writer, settle).map(Some)
+    actions::bare_item_placement_for_cli(config, writer, settle, answer).map(Some)
 }
 
 /// `--new` pins CREATE semantics: refuse when the name is already a profile on
@@ -1810,11 +1824,35 @@ fn cmd_login(args: LoginArgs) -> Result<()> {
                 {
                     // Read after the confirm: the entry's config predates it.
                     let mut fresh = load_config()?;
-                    let writes = fresh.is_active(&target) || fresh.state.active_profile.is_none();
+                    // The writer follows the write's own mirror arm: the
+                    // overwrite force-links the active target (absent arm
+                    // signs out) or guarded-links the first account (absent
+                    // arm leaves the item). An api-key reauth keeps the
+                    // stored login, so its settle-time source is the
+                    // write's; a browser reauth replaces the store, so an
+                    // unknown source reads as an install, which asks more,
+                    // never less.
+                    let source_path = if is_api {
+                        claude::install_source_path(&target).ok()
+                    } else {
+                        None
+                    };
+                    let source = source_path.as_deref();
+                    let writer = if fresh.is_active(&target) {
+                        Some(claude::sign_out_settle_writer(
+                            source,
+                            claude::BareItemWriter::Switch,
+                            claude::BareItemWriter::SignOutOnly,
+                        ))
+                    } else if fresh.state.active_profile.is_none() {
+                        claude::leave_settle_writer(source, claude::BareItemWriter::Switch)
+                    } else {
+                        None
+                    };
                     _placed = settle_bare_item_for_cli(
                         &mut fresh,
-                        writes,
-                        claude::BareItemWriter::Switch,
+                        writer,
+                        actions::UnsavedLoginAnswer::Unasked,
                     )?;
                 }
                 if is_api {
@@ -1875,23 +1913,31 @@ fn cmd_login(args: LoginArgs) -> Result<()> {
         // A first account becomes the active one, linking the live slot.
         // Settled before the browser login, as the reauth arm is.
         #[cfg(target_os = "macos")]
-        let _placed = {
-            let writes = config.state.active_profile.is_none();
-            settle_bare_item_for_cli(&mut config, writes, claude::BareItemWriter::Switch)?
+        let placed = {
+            // The first account's link runs after the browser login lands
+            // the store, so its source cannot be read yet; an unknown
+            // source reads as an install, which asks more, never less.
+            let writer = config
+                .state
+                .active_profile
+                .is_none()
+                .then_some(claude::BareItemWriter::Switch);
+            settle_bare_item_for_cli(&mut config, writer, actions::UnsavedLoginAnswer::Unasked)?
         };
-        // The requested default model rides the capture's own save, so the
-        // profile's sessions route there from the first launch.
-        config = capture_new_profile(
+        #[cfg(target_os = "macos")]
+        let prompt_created = placed
+            .as_ref()
+            .map_or(&[][..], claude::BareItemPlacement::created);
+        #[cfg(not(target_os = "macos"))]
+        let prompt_created: &[ProfileName] = &[];
+        let report = land_new_profile(
+            &mut config,
             &target,
-            profile::ModelSettings {
-                default: args.model.clone(),
-                ..Default::default()
-            },
+            prompt_created,
+            args.model.as_deref(),
             || run_oauth(false, &target),
         )?;
-        outln!(
-            "clauth: captured into profile '{target}'. Switch to it with:  clauth switch {target}"
-        );
+        outln!("{report}");
     }
     // CLA-SPLIT: the sidecar outranks `credentials.json` at every switch. What
     // that costs depends on the kind, so the copy lives in one place with the
@@ -2569,12 +2615,17 @@ fn cmd_capture(profile: &str, as_new: bool) -> Result<()> {
         .canonical_name(typed)
         .unwrap_or_else(|| typed.to_string());
     let became_active = actions::capture_current_login(&mut config, &name, as_new)?;
-    if became_active {
-        outln!("clauth: captured into profile '{name}'. It is the active account.");
-    } else {
-        outln!("clauth: captured into profile '{name}'. Switch to it with:  clauth switch {name}");
-    }
+    outln!("{}", capture_report(&name, became_active));
     Ok(())
+}
+
+/// The line a capture into `name` reports.
+fn capture_report(name: &str, active: bool) -> String {
+    if active {
+        format!("clauth: captured into profile '{name}'. It is the active account.")
+    } else {
+        format!("clauth: captured into profile '{name}'. Switch to it with:  clauth switch {name}")
+    }
 }
 
 /// The Alibaba arm of [`cmd_login`]: open the Model Studio console, catch the
@@ -2641,6 +2692,44 @@ fn reauth_profile(
         actions::set_profile_default_model(&mut config, target, &account, model)?;
     }
     Ok(Some(config))
+}
+
+/// The new-profile arm past its settle, returning the line to report. A prompt
+/// that created `target` for the login it saved has left nothing to log in to:
+/// `model` lands on that account and the line says whether it is the active
+/// one. Any other run takes the browser trip ([`capture_new_profile`]).
+/// `prompt_created` is what tells the two apart, never `config` alone: a peer
+/// creating `target` during the prompt reads the same there, and that account
+/// stays the capture's to refuse.
+fn land_new_profile(
+    config: &mut AppConfig,
+    target: &ProfileName,
+    prompt_created: &[ProfileName],
+    model: Option<&str>,
+    collect: impl FnOnce() -> Result<actions::CaptureSnapshot>,
+) -> Result<String> {
+    let holder = config.canonical_name(target);
+    if let Some(created) = prompt_created
+        .iter()
+        .find(|created| holder.as_deref() == Some(created.as_str()))
+    {
+        if let Some(model) = model {
+            let account = profile::claim_profile_id(created)?;
+            actions::set_profile_default_model(config, created, &account, model)?;
+        }
+        return Ok(capture_report(created, config.is_active(created)));
+    }
+    // The requested default model rides the capture's own save, so the
+    // profile's sessions route there from the first launch.
+    *config = capture_new_profile(
+        target,
+        profile::ModelSettings {
+            default: model.map(str::to_string),
+            ..Default::default()
+        },
+        collect,
+    )?;
+    Ok(capture_report(target, config.is_active(target)))
 }
 
 /// The new-profile arm's landing: `collect` runs the browser trip, and the
@@ -2941,8 +3030,19 @@ fn cmd_static_token_clear(name: &str, yes: bool) -> Result<()> {
     #[cfg(target_os = "macos")]
     let _placed = {
         let mut fresh = load_config()?;
-        let writes = fresh.is_active(target);
-        settle_bare_item_for_cli(&mut fresh, writes, claude::BareItemWriter::Switch)?
+        // The write's mirror arm judges the POST-clear source: the sidecar
+        // is gone when the relink resolves it, so an account whose
+        // `credentials.json` is absent signs the item out.
+        let writer = fresh.is_active(target).then(|| {
+            claude::sign_out_settle_writer(
+                profile::profile_subpath(target, "credentials.json")
+                    .ok()
+                    .as_deref(),
+                claude::BareItemWriter::Switch,
+                claude::BareItemWriter::SignOutOnly,
+            )
+        });
+        settle_bare_item_for_cli(&mut fresh, writer, actions::UnsavedLoginAnswer::Unasked)?
     };
     // Serialized on the rotation guard for the same reason the bare restore is:
     // a rotation in flight that still sees the flag set would re-stamp the
@@ -3228,21 +3328,54 @@ fn codex_collision_note(canonical: &ProfileName, verb: &str) -> String {
     format!("clauth: note: '{canonical}' also names a codex profile. This {verb} the CLAUDE one")
 }
 
+/// How `clauth delete` confirms: `--yes`, a prompt read off a terminal's stdin
+/// (`R`), or neither, which refuses: a delete is an irreversible
+/// `remove_dir_all`, so unlike a reauth a non-TTY stdin or stdout gets no
+/// implicit yes.
+enum DeleteConfirm<R> {
+    Yes,
+    Prompt(R),
+    Unattended,
+}
+
 /// `clauth delete <name> [--yes] [--force]` — remove a profile and all its
 /// credentials (the whole on-disk profile dir + state + caches), OAuth or
-/// API-key. Prompts `[y/N]` on a TTY unless `--yes`. Delete is an irreversible
-/// `remove_dir_all`, so unlike a reauth a non-TTY stdin or stdout does NOT get
-/// an implicit yes: it must pass `--yes`, else the delete is refused. A profile
-/// held by a live `clauth start` session is refused unless `--force`
-/// (independent of `--yes`). If the deleted profile was active, its live
-/// `~/.claude/.credentials.json` link and settings.json endpoint are cleared.
+/// API-key. Prompts `[y/N]` on a TTY unless `--yes`; a non-TTY stdin or stdout
+/// must pass `--yes`. A profile held by a live `clauth start` session is
+/// refused unless `--force` (independent of `--yes`). If the deleted profile
+/// was active, its live `~/.claude/.credentials.json` link and settings.json
+/// endpoint are cleared.
 fn cmd_delete(name: &str, yes: bool, force: bool) -> Result<()> {
+    use std::io::IsTerminal as _;
+    // A `BufReader` over `Stdin`, never `StdinLock`: the macOS settle below
+    // reads stdin itself, and a lock held across it would block.
+    let confirm = if yes {
+        DeleteConfirm::Yes
+    } else if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        DeleteConfirm::Prompt(std::io::BufReader::new(std::io::stdin()))
+    } else {
+        DeleteConfirm::Unattended
+    };
+    delete_confirmed(name, force, confirm)
+}
+
+/// [`cmd_delete`] past its terminal check. Over a live login no clauth account
+/// stores, which deleting the active account would remove, the prompt asks
+/// about that login instead of `[y/N]` while `--yes` and a piped run refuse,
+/// all naming the two accounts by email. A `d` answer covers a readable
+/// Keychain item holding that same login too, so the delete's settle never
+/// asks about it again.
+fn delete_confirmed(
+    name: &str,
+    force: bool,
+    mut confirm: DeleteConfirm<impl std::io::BufRead>,
+) -> Result<()> {
     platform::init();
     let mut config = load_config()?;
     let Some(canonical) = config.canonical_name(name) else {
         // Not a claude name — a codex profile deletes through its own state
         // file, same confirm gate, same flags.
-        return cmd_delete_codex(&config, name, yes, force);
+        return cmd_delete_codex(&config, name, &mut confirm, force);
     };
     let canonical = ProfileName::from(canonical);
     // Same collision note as `cmd_switch`, and it matters more here: the verb
@@ -3266,67 +3399,112 @@ fn cmd_delete(name: &str, yes: bool, force: bool) -> Result<()> {
             return Err(actions::unclassifiable_proxy_config(&canonical));
         }
     };
-    if !confirm_profile_delete(&canonical, proxy.as_ref(), yes)? {
-        return Ok(());
-    }
     let was_active = config.is_active(&canonical);
-    // Deleting the active profile signs the live slot out. Settled ahead of a
-    // proxy account's upstream delete, so a refused or cancelled settle
-    // deletes nothing anywhere.
-    #[cfg(target_os = "macos")]
-    let _placed =
-        settle_bare_item_for_cli(&mut config, was_active, claude::BareItemWriter::SignOut)?;
-    // A proxy account deletes through its proxy: every local refusal is
-    // decided first, then the proxy deletes the account (unreachable →
-    // refuse naming it, deleting NOTHING), then the profile goes
-    // ([`actions::delete_proxy_profile`]).
-    if let Some(record) = proxy {
-        let rotation = actions::rotation_guard_for_mutation(&canonical)?;
-        actions::delete_proxy_profile(&mut config, &canonical, force, &rotation, &record)?;
-        if was_active {
-            outln!(
-                "clauth: deleted profile '{canonical}' and its account on proxy {:?} (was \
-                 active; live credentials cleared).",
-                record.service.as_str()
-            );
-        } else {
-            outln!(
-                "clauth: deleted profile '{canonical}' and its account on proxy {:?}.",
-                record.service.as_str()
-            );
+    // A read error asks nothing here: the delete's hold reads again and fails
+    // closed on it.
+    let mut answer = if was_active && claude::live_login_would_be_lost(&canonical).unwrap_or(false)
+    {
+        match confirm_unsaved_login_delete(&canonical, &mut confirm)? {
+            Some(answer) => answer,
+            None => return Ok(()),
         }
+    } else if confirm_profile_delete(&canonical, proxy.as_ref(), &mut confirm)? {
+        actions::UnsavedLoginAnswer::Unasked
+    } else {
+        return Ok(());
+    };
+    // The unsaved-login question does not name a proxy account's upstream
+    // delete, so its `d` still meets that confirm.
+    if proxy.is_some()
+        && answer != actions::UnsavedLoginAnswer::Unasked
+        && !confirm_profile_delete(&canonical, proxy.as_ref(), &mut confirm)?
+    {
         return Ok(());
     }
-    let rotation = actions::rotation_guard_for_mutation(&canonical)?;
-    actions::delete_profile(&mut config, &canonical, force, &rotation)?;
-    if was_active {
-        outln!("clauth: deleted profile '{canonical}' (was active; live credentials cleared).");
-    } else {
-        outln!("clauth: deleted profile '{canonical}'.");
+    let yes = matches!(confirm, DeleteConfirm::Yes);
+    // Deleting the active profile signs the live slot out, adopting nothing.
+    // Settled ahead of a proxy account's upstream delete, so a refused or
+    // cancelled settle deletes nothing anywhere.
+    #[cfg(target_os = "macos")]
+    let _placed = settle_bare_item_for_cli(
+        &mut config,
+        was_active.then_some(claude::BareItemWriter::SignOutOnly),
+        answer,
+    )?;
+    loop {
+        // Taken per attempt and dropped before the re-ask below: the question's
+        // `/profile` probe and the human's wait must not keep a peer's token
+        // rotation out.
+        let rotation = actions::rotation_guard_for_mutation(&canonical)?;
+        // A proxy account deletes through its proxy: every local refusal is
+        // decided first, then the proxy deletes the account (unreachable →
+        // refuse naming it, deleting NOTHING), then the profile goes
+        // ([`actions::delete_proxy_profile`]).
+        let outcome = match &proxy {
+            Some(record) => actions::delete_proxy_profile(
+                &mut config,
+                &canonical,
+                force,
+                &rotation,
+                record,
+                answer,
+            ),
+            None => actions::delete_profile(&mut config, &canonical, force, &rotation, answer),
+        };
+        drop(rotation);
+        match outcome {
+            Ok(()) => break,
+            // A login landed after the question. `--yes` refuses as it would
+            // have there; a terminal asks about the new login, the way the
+            // switch prompt re-asks, and a closed stdin aborts.
+            Err(e) => match e.downcast::<actions::UnsavedLiveLogin>() {
+                Ok(refused) if yes => {
+                    return Err(anyhow::Error::new(UnsavedLoginYesRefusal::read(
+                        &refused.name,
+                    )));
+                }
+                Ok(_) => match confirm_unsaved_login_delete(&canonical, &mut confirm)? {
+                    Some(next) => answer = next,
+                    None => return Ok(()),
+                },
+                Err(e) => return Err(e),
+            },
+        }
+    }
+    match (&proxy, was_active) {
+        (Some(record), true) => outln!(
+            "clauth: deleted profile '{canonical}' and its account on proxy {:?} (was \
+             active; live credentials cleared).",
+            record.service.as_str()
+        ),
+        (Some(record), false) => outln!(
+            "clauth: deleted profile '{canonical}' and its account on proxy {:?}.",
+            record.service.as_str()
+        ),
+        (None, true) => {
+            outln!("clauth: deleted profile '{canonical}' (was active; live credentials cleared).")
+        }
+        (None, false) => outln!("clauth: deleted profile '{canonical}'."),
     }
     Ok(())
 }
 
-/// The `delete` confirm gate, one spelling for both harnesses: refuse a
-/// promptless non-TTY delete, prompt on a TTY, `--yes` skips. `Ok(false)` is
-/// the clean abort.
+/// The `delete` confirm gate, one spelling for both harnesses: `--yes` skips,
+/// a terminal prompts `[y/N]`, anything else refuses. `Ok(false)` is the clean
+/// abort.
 fn confirm_profile_delete(
     canonical: &str,
     proxy: Option<&crate::profile::ProxyAccount>,
-    yes: bool,
+    confirm: &mut DeleteConfirm<impl std::io::BufRead>,
 ) -> Result<bool> {
-    if yes {
-        return Ok(true);
-    }
-    use std::io::IsTerminal as _;
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        anyhow::bail!(
-            "refusing to delete '{canonical}' without confirmation; pass --yes for a non-interactive delete"
-        );
-    }
+    let input = match confirm {
+        DeleteConfirm::Yes => return Ok(true),
+        DeleteConfirm::Unattended => return Err(unattended_delete_refusal(canonical)),
+        DeleteConfirm::Prompt(input) => input,
+    };
     out!("{}", delete_prompt(canonical, proxy));
     let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
+    input.read_line(&mut answer)?;
     if !reauth_confirmed(&answer) {
         outln!("clauth: aborted. '{canonical}' left in place.");
         return Ok(false);
@@ -3347,6 +3525,107 @@ fn delete_prompt(canonical: &str, proxy: Option<&crate::profile::ProxyAccount>) 
         ),
     }
 }
+
+/// The refusal of a delete with no terminal to prompt on and no `--yes`.
+fn unattended_delete_refusal(canonical: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "refusing to delete '{canonical}' without confirmation; pass --yes for a non-interactive delete"
+    )
+}
+
+/// `clauth delete`'s unsaved-login refusal prints as one `clauth: `
+/// sentence and exits 1 with no `Error:` line; every other error keeps
+/// [`exit_code`]'s rendering.
+fn report_delete_refusal(outcome: Result<()>) -> Result<()> {
+    outcome.map_err(|e| match e.downcast::<UnsavedLoginYesRefusal>() {
+        Ok(refusal) => {
+            errln!("clauth: {refusal}");
+            anyhow::Error::new(FailureReported)
+        }
+        Err(e) => e,
+    })
+}
+
+/// The `delete` gate over a live login no clauth account stores: `--yes` and a
+/// piped run refuse naming both accounts and the terminal route, a terminal
+/// asks `d`/`c` about that login, and anything else refuses as
+/// [`confirm_profile_delete`] does. The emails are read before anything
+/// prints. `d` answers for the login the question read; `c`, any other line or
+/// a closed stdin is the clean abort (`None`).
+fn confirm_unsaved_login_delete(
+    canonical: &ProfileName,
+    confirm: &mut DeleteConfirm<impl std::io::BufRead>,
+) -> Result<Option<actions::UnsavedLoginAnswer>> {
+    let input = match confirm {
+        // A piped run has no terminal to ask on; the `--yes` sentence names
+        // the terminal route as the way to choose.
+        DeleteConfirm::Yes | DeleteConfirm::Unattended => {
+            anyhow::bail!(UnsavedLoginYesRefusal::read(canonical));
+        }
+        DeleteConfirm::Prompt(input) => input,
+    };
+    let live = claude::read_live_login_file();
+    let emails = {
+        // The live login's `/profile` probe is a network call.
+        let _spinner = spinner::Spinner::start("clauth: looking up the unsaved login's account");
+        actions::UnsavedLoginEmails::read(canonical, live.creds.as_ref())
+    };
+    outln!(
+        "clauth: ~/.claude holds a login no clauth account has saved, and deleting '{canonical}' removes it"
+    );
+    for row in emails.rows(canonical) {
+        outln!("{row}");
+    }
+    outln!("  d  delete   delete '{canonical}' anyway; the unsaved login is lost for good");
+    outln!("  c  cancel   leave everything as it is");
+    outln!("  tip: save it first with:  clauth capture <name>");
+    out!("choose [d/c]: ");
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    if answer.trim().eq_ignore_ascii_case("d") {
+        return Ok(Some(actions::UnsavedLoginAnswer::Discard(live.fingerprint)));
+    }
+    outln!("clauth: aborted. '{canonical}' left in place.");
+    Ok(None)
+}
+
+/// `clauth delete <name> --yes` refused over a live login no clauth account
+/// stores: the delete would remove that login's only copy. Its `Display` is the
+/// whole sentence.
+#[derive(Debug)]
+struct UnsavedLoginYesRefusal {
+    name: ProfileName,
+    emails: actions::UnsavedLoginEmails,
+}
+
+impl UnsavedLoginYesRefusal {
+    /// The refusal over the live login as it reads now.
+    fn read(name: &ProfileName) -> Self {
+        let live = claude::read_claude_credentials().ok().flatten();
+        // The live login's `/profile` probe is a network call.
+        let _spinner = spinner::Spinner::start("clauth: looking up the unsaved login's account");
+        Self {
+            emails: actions::UnsavedLoginEmails::read(name, live.as_ref()),
+            name: name.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for UnsavedLoginYesRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { name, emails } = self;
+        write!(
+            f,
+            "~/.claude holds a login no clauth account has saved (live login: {}; '{name}': {}); \
+             not deleting '{name}', so that login is not lost; save it first with:  clauth \
+             capture <name>, or run the delete in a terminal without --yes to choose",
+            emails.live_or_unknown(),
+            emails.account_or_unknown(),
+        )
+    }
+}
+
+impl std::error::Error for UnsavedLoginYesRefusal {}
 
 /// The CLI's `--force` tail on the codex live-session refusal: the typed
 /// refusal plus the escape hatch, as one leaf sentence. The wrapped refusal
@@ -3369,11 +3648,16 @@ impl std::error::Error for CodexLiveSessionTail {}
 /// postscript names what a codex profile installs globally — the slot(s) clauth
 /// linked onto it — when the delete detached them, saying per slot what became
 /// of the operator's own codex.
-fn cmd_delete_codex(config: &AppConfig, name: &str, yes: bool, force: bool) -> Result<()> {
+fn cmd_delete_codex(
+    config: &AppConfig,
+    name: &str,
+    confirm: &mut DeleteConfirm<impl std::io::BufRead>,
+    force: bool,
+) -> Result<()> {
     let Some(canonical) = codex_profiles::CodexState::load()?.canonical_name(name) else {
         return Err(unknown_profile_error(config, name));
     };
-    if !confirm_profile_delete(&canonical, None, yes)? {
+    if !confirm_profile_delete(&canonical, None, confirm)? {
         return Ok(());
     }
     let rotation = actions::rotation_guard_for_mutation(&ProfileName::from(canonical.as_str()))?;
@@ -3444,8 +3728,11 @@ fn cmd_rename(name: &str, new_name: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     let _placed = {
         let was_active = config.is_active(&old);
-        let placed =
-            settle_bare_item_for_cli(&mut config, was_active, claude::BareItemWriter::Switch)?;
+        let placed = settle_bare_item_for_cli(
+            &mut config,
+            was_active.then_some(claude::BareItemWriter::Rename),
+            actions::UnsavedLoginAnswer::Unasked,
+        )?;
         // The settle's prompt can save an unplaced login under the name typed
         // here, so the check above may no longer hold.
         actions::validate_profile_name(
@@ -3620,6 +3907,7 @@ fn cmd_rolling_token(name: &str) -> Result<()> {
             &mut config,
             writer,
             settle,
+            actions::UnsavedLoginAnswer::Unasked,
         )?)
     } else {
         None
@@ -3823,7 +4111,11 @@ fn cmd_static_token(name: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     let _placed = {
         let writes = config.is_active(&canonical);
-        settle_bare_item_for_cli(&mut config, writes, claude::BareItemWriter::Switch)?
+        settle_bare_item_for_cli(
+            &mut config,
+            writes.then_some(claude::BareItemWriter::Switch),
+            actions::UnsavedLoginAnswer::Unasked,
+        )?
     };
     // The whole restore (flag flip + mint restore) serializes on the profile's
     // rotation guard: without it, a concurrent rotation that still sees the

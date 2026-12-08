@@ -5621,8 +5621,9 @@ fn force_snapshot_does_not_resurrect_a_deleted_profile() {
     )
     .expect("write live");
 
-    // CLI account mutation on a config where `gone` is NOT active, so the delete
-    // leaves the live file alone.
+    // CLI account mutation: the delete's hold reads fresh disk state, where
+    // `gone` is active, so it removes the live file; the answer covers that
+    // login. Clearing the in-memory copy's marker does not reach that read.
     let mut disk = crate::profile::load_config().expect("load disk config");
     disk.state.active_profile = None;
     let guard = crate::runtime::RotationGuard::acquire(&crate::profile::ProfileName::from("gone"))
@@ -5632,6 +5633,7 @@ fn force_snapshot_does_not_resurrect_a_deleted_profile() {
         &crate::profile::ProfileName::from("gone"),
         false,
         &guard,
+        crate::actions::UnsavedLoginAnswer::Discard(crate::claude::live_file_fingerprint()),
     )
     .expect("delete");
     drop(guard);
@@ -6202,6 +6204,325 @@ fn runtime_model_sources_read_the_runtime_models_and_drop_a_missing_default() {
 
     let empty = runtime_model_sources(None, &no_default, &[]);
     assert!(empty.model.is_none() && empty.fallbacks.is_none());
+}
+
+// ── a refused runtime build keeps the member's own model rows ──────────────
+
+/// The global model values a shared build reads off the live file, one per
+/// slot the demand draws from: a torn record cannot judge any of them
+/// clauth's, so none may reach the refused overlay.
+const GLOBAL_MODEL_VALUES: &str = r#"{
+  "model": "global-model",
+  "advisorModel": "global-advisor",
+  "agent": "global-agent",
+  "fallbackModel": ["global-fallback"],
+  "env": {
+    "ANTHROPIC_MODEL": "global-env-model",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "global-subagent",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "global-opus",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "global-haiku",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "global-sonnet",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL": "global-fable",
+    "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"
+  }
+}"#;
+
+/// A member with its own `[models]` and `[env]` rows that leaves unset model
+/// keys `GLOBAL_MODEL_VALUES` holds, so a torn record refuses its shared build.
+fn member_with_own_rows() -> Profile {
+    let mut profile = Profile::new("member".to_string(), None, None);
+    profile.models.default = Some("member-default".to_string());
+    profile.models.subagent = Some("member-subagent".to_string());
+    profile.models.opus = Some("member-opus".to_string());
+    profile.env.insert(
+        "ANTHROPIC_MODEL".to_string(),
+        "member-env-model".to_string(),
+    );
+    profile
+}
+
+/// The refused overlay is the isolated build of the same member on every
+/// field `RuntimeModelSources` holds, so a leaked global value cannot hide
+/// behind a matching headline.
+fn assert_overlay_is_the_isolated_build(refused: &RuntimeModelSources, member: &Profile) {
+    let isolated = runtime_model_sources(None, member, &[]);
+    let RuntimeModelSources {
+        model,
+        agent,
+        fallbacks,
+        advisor,
+        env_anthropic,
+        env_subagent,
+        env_disable_advisor,
+        env_opus,
+        env_sonnet,
+        env_haiku,
+        env_fable,
+    } = refused;
+    assert_eq!(*model, isolated.model);
+    assert_eq!(*agent, isolated.agent);
+    assert_eq!(*fallbacks, isolated.fallbacks);
+    assert_eq!(*advisor, isolated.advisor);
+    assert_eq!(*env_anthropic, isolated.env_anthropic);
+    assert_eq!(*env_subagent, isolated.env_subagent);
+    assert_eq!(*env_disable_advisor, isolated.env_disable_advisor);
+    assert_eq!(*env_opus, isolated.env_opus);
+    assert_eq!(*env_sonnet, isolated.env_sonnet);
+    assert_eq!(*env_haiku, isolated.env_haiku);
+    assert_eq!(*env_fable, isolated.env_fable);
+}
+
+/// A torn record refuses the shared launch build while the demand's overlay
+/// keeps the member's own `[models]`/`[env]` rows and no global value.
+#[test]
+fn a_refused_overlay_falls_back_to_the_members_own_model_rows() {
+    let _home = HomeSandbox::new();
+    seed_live_settings(GLOBAL_MODEL_VALUES);
+    atomic_write_600(&saved_base_env_record(), r#"{"models":"sk-saved-secret""#)
+        .expect("seed a torn record");
+    let member = member_with_own_rows();
+
+    let error = build_runtime_settings_json(
+        Some(&claude_settings_path().expect("settings path")),
+        &member,
+        &[],
+    )
+    .expect_err("the shared launch build still refuses");
+    assert!(
+        format!("{error:#}").contains("base-env.json"),
+        "names the record: {error:#}"
+    );
+
+    let refused = runtime_model_sources(
+        Some(&claude_settings_path().expect("settings path")),
+        &member,
+        &[],
+    );
+    assert_eq!(
+        refused.model.as_deref(),
+        Some("member-default"),
+        "the member's own default, never the empty overlay"
+    );
+    assert_eq!(refused.agent, None, "the global agent is not judged");
+    assert_eq!(
+        refused.fallbacks, None,
+        "the global fallback list is not judged"
+    );
+    assert_eq!(
+        refused.advisor, None,
+        "the global advisorModel is not judged"
+    );
+    assert_eq!(
+        refused.env_anthropic.as_deref(),
+        Some("member-env-model"),
+        "the member's own [env] model key"
+    );
+    assert_eq!(
+        refused.env_subagent.as_deref(),
+        Some("member-subagent"),
+        "the member's own [models] subagent row"
+    );
+    assert_eq!(
+        refused.env_opus.as_deref(),
+        Some("member-opus"),
+        "the member's own alias remap row"
+    );
+    assert_eq!(refused.env_disable_advisor, None);
+    assert_eq!(refused.env_sonnet, None);
+    assert_eq!(refused.env_haiku, None, "the global env model key");
+    assert_eq!(refused.env_fable, None);
+    assert_overlay_is_the_isolated_build(&refused, &member);
+}
+
+/// An IO fault on the record (a directory at its path) reaches the same
+/// fallback as a torn one.
+#[test]
+fn an_unreadable_record_falls_back_to_the_isolated_overlay() {
+    let _home = HomeSandbox::new();
+    seed_live_settings(GLOBAL_MODEL_VALUES);
+    fs::create_dir_all(saved_base_env_record()).expect("a directory at the record path");
+    let member = member_with_own_rows();
+
+    build_runtime_settings_json(
+        Some(&claude_settings_path().expect("settings path")),
+        &member,
+        &[],
+    )
+    .expect_err("an unreadable record still refuses the shared build");
+    let refused = runtime_model_sources(
+        Some(&claude_settings_path().expect("settings path")),
+        &member,
+        &[],
+    );
+    assert_eq!(refused.model.as_deref(), Some("member-default"));
+    assert_eq!(refused.advisor, None);
+    assert_overlay_is_the_isolated_build(&refused, &member);
+}
+
+/// A record naming a version this clauth does not read reaches the same
+/// fallback.
+#[test]
+fn a_record_naming_another_version_falls_back_to_the_isolated_overlay() {
+    let _home = HomeSandbox::new();
+    seed_live_settings(GLOBAL_MODEL_VALUES);
+    atomic_write_600(&saved_base_env_record(), r#"{"v":99,"keys":{}}"#)
+        .expect("seed a record of another version");
+    let member = member_with_own_rows();
+
+    build_runtime_settings_json(
+        Some(&claude_settings_path().expect("settings path")),
+        &member,
+        &[],
+    )
+    .expect_err("a record of another version still refuses the shared build");
+    let refused = runtime_model_sources(
+        Some(&claude_settings_path().expect("settings path")),
+        &member,
+        &[],
+    );
+    assert_eq!(refused.model.as_deref(), Some("member-default"));
+    assert_eq!(refused.advisor, None);
+    assert_overlay_is_the_isolated_build(&refused, &member);
+}
+
+/// A build that refuses on the live settings file itself, not the record,
+/// reaches the same fallback: the demand still carries the member's own rows.
+#[test]
+fn a_torn_live_settings_file_falls_back_to_the_isolated_overlay() {
+    let _home = HomeSandbox::new();
+    seed_live_settings(r#"{"model": "#);
+    let member = member_with_own_rows();
+
+    build_runtime_settings_json(
+        Some(&claude_settings_path().expect("settings path")),
+        &member,
+        &[],
+    )
+    .expect_err("a torn live settings file refuses the shared build");
+    let refused = runtime_model_sources(
+        Some(&claude_settings_path().expect("settings path")),
+        &member,
+        &[],
+    );
+    assert_eq!(refused.model.as_deref(), Some("member-default"));
+    assert_overlay_is_the_isolated_build(&refused, &member);
+}
+
+/// A record that reads fine keeps the shared overlay for the same member: the
+/// global `advisorModel` the record does not judge clauth's still counts,
+/// beside the member's own rows.
+#[test]
+fn a_record_that_reads_fine_keeps_the_shared_overlays_global_values() {
+    let _home = HomeSandbox::new();
+    seed_live_settings(GLOBAL_MODEL_VALUES);
+    atomic_write_600(
+        &saved_base_env_record(),
+        serde_json::to_vec(&SavedBaseEnv::default()).expect("ser"),
+    )
+    .expect("seed a record that reads");
+    let member = member_with_own_rows();
+
+    let overlay = runtime_model_sources(
+        Some(&claude_settings_path().expect("settings path")),
+        &member,
+        &[],
+    );
+    assert_eq!(overlay.model.as_deref(), Some("member-default"));
+    assert_eq!(
+        overlay.advisor.as_deref(),
+        Some("global-advisor"),
+        "the global advisorModel the record does not judge clauth's stays"
+    );
+    assert_eq!(overlay.agent.as_deref(), Some("global-agent"));
+    assert_eq!(overlay.fallbacks, Some(vec!["global-fallback".to_owned()]));
+    assert_eq!(
+        overlay.env_anthropic.as_deref(),
+        Some("member-env-model"),
+        "the member's own [env] row wins over the global one"
+    );
+    assert_eq!(
+        overlay.env_haiku.as_deref(),
+        Some("global-haiku"),
+        "a global model env key the record does not judge clauth's stays"
+    );
+    assert_eq!(overlay.env_disable_advisor.as_deref(), Some("1"));
+    assert_eq!(
+        overlay.env_subagent.as_deref(),
+        Some("member-subagent"),
+        "the member's own row"
+    );
+}
+
+/// A refused shared build whose fallback build fails too — the base-less build
+/// cannot resolve its `apiKeyHelper` exe — keeps the empty overlay, with no
+/// panic: the arm the fallback's own failure reaches.
+#[test]
+fn a_refused_overlay_whose_fallback_build_fails_too_stays_empty() {
+    let home = HomeSandbox::new();
+    seed_live_settings(GLOBAL_MODEL_VALUES);
+    atomic_write_600(&saved_base_env_record(), r#"{"models":"sk-saved-secret""#)
+        .expect("seed a torn record");
+    let mut member = member_with_own_rows();
+    member.api_key = Some("sk-ant-api03-fallback-fails".to_string());
+    let fault = FailApiKeyHelperExe::new(&home);
+
+    let error = build_runtime_settings_json(
+        Some(&claude_settings_path().expect("settings path")),
+        &member,
+        &[],
+    )
+    .expect_err("the shared launch build still refuses");
+    assert!(
+        format!("{error:#}").contains("base-env.json"),
+        "the shared refusal is the torn record, not the armed fault: {error:#}"
+    );
+    build_claude_settings_json(None, &member, &[])
+        .expect_err("the base-less build fails while the fault is armed");
+    build_claude_settings_json(None, &Profile::new("keyless".to_string(), None, None), &[])
+        .expect("a member with no api key never reaches the helper's exe");
+
+    let refused = runtime_model_sources(
+        Some(&claude_settings_path().expect("settings path")),
+        &member,
+        &[],
+    );
+    let RuntimeModelSources {
+        model,
+        agent,
+        fallbacks,
+        advisor,
+        env_anthropic,
+        env_subagent,
+        env_disable_advisor,
+        env_opus,
+        env_sonnet,
+        env_haiku,
+        env_fable,
+    } = refused;
+    assert_eq!(model, None);
+    assert_eq!(agent, None);
+    assert_eq!(fallbacks, None);
+    assert_eq!(advisor, None);
+    assert_eq!(env_anthropic, None);
+    assert_eq!(env_subagent, None);
+    assert_eq!(env_disable_advisor, None);
+    assert_eq!(env_opus, None);
+    assert_eq!(env_sonnet, None);
+    assert_eq!(env_haiku, None);
+    assert_eq!(env_fable, None);
+
+    drop(fault);
+    assert_eq!(
+        runtime_model_sources(
+            Some(&claude_settings_path().expect("settings path")),
+            &member,
+            &[],
+        )
+        .model
+        .as_deref(),
+        Some("member-default"),
+        "the same refused call falls back to the member's own rows once the fault is gone"
+    );
 }
 
 // ── preserve_non_login_keys: every non-login key stays with its account ─────
@@ -7941,8 +8262,125 @@ fn the_off_loop_settle_refuses_on_a_remembered_failed_lookup() {
         format!("{err:#}"),
         "the macOS Keychain holds a login no clauth account has saved yet, and clauth could not \
          look up its owner (profile endpoint returned HTTP 503); not signing out, so that login \
-         is not lost; run the switch again once online"
+         is not lost; try again once online"
     );
+}
+
+/// A queued switch onto an account that stores no login signs the bare item
+/// out, so the daemon's drain settles it as a sign-out, as the CLI and REST
+/// switches do: its refusal says so.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_daemons_switch_drain_onto_a_loginless_target_refuses_as_a_sign_out() {
+    let _home = crate::testutil::HomeSandbox::new();
+    roster_holding(&[("a", live_pair("a-acc", "a-ref"), "uuid-a")]);
+    save_profile(&crate::profile::Profile::new(
+        "k".to_string(),
+        Some("https://api.example.com".to_string()),
+        Some("sk-k".to_string()),
+    ))
+    .expect("save the key-only account");
+    crate::profile::save_app_state(&crate::profile::AppState {
+        active_profile: Some("a".into()),
+        profiles: vec![ProfileName::from("a"), ProfileName::from("k")],
+        ..Default::default()
+    })
+    .expect("persist state");
+    crate::claude::force_link_profile_credentials(&ProfileName::from("a")).expect("link a");
+    let _keychain = crate::keychain::fake::FakeKeychain::arm(Some(&live_pair(
+        "drain-loginless-acc",
+        "drain-loginless-ref",
+    )));
+    memoize_bare_item_probe(
+        crate::usage::identity_key("drain-loginless-acc"),
+        Err(BareItemProbeFailure {
+            cause: "profile endpoint returned HTTP 503".to_string(),
+            unauthorized: false,
+        }),
+    );
+    let lines = crate::logline::LogLines::new();
+    let capture = lines.capture_here();
+
+    let queued = crate::daemon::tests::drain_queued_switch("k");
+
+    drop(capture);
+    assert_eq!(
+        queued,
+        vec!["k".to_string()],
+        "the refused switch stays queued"
+    );
+    assert_eq!(
+        lines.snapshot(),
+        vec![
+            "clauth daemon: deferring switch to 'k': the macOS Keychain holds a login no clauth \
+             account has saved yet, and clauth could not look up its owner (profile endpoint \
+             returned HTTP 503); not signing out, so that login is not lost; try again once online"
+                .to_string()
+        ]
+    );
+}
+
+/// The same drain's write runs under the settle's writer too: the item
+/// settles clean (it holds the active account's own login), a login nobody
+/// saved lands in it before the hold, and the sign-out refuses in sign-out
+/// words.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_daemons_switch_drain_onto_a_loginless_target_refuses_its_write_as_a_sign_out() {
+    let _home = crate::testutil::HomeSandbox::new();
+    roster_holding(&[("a", live_pair("a-acc", "a-ref"), "uuid-a")]);
+    save_profile(&crate::profile::Profile::new(
+        "k".to_string(),
+        Some("https://api.example.com".to_string()),
+        Some("sk-k".to_string()),
+    ))
+    .expect("save the key-only account");
+    crate::profile::save_app_state(&crate::profile::AppState {
+        active_profile: Some("a".into()),
+        profiles: vec![ProfileName::from("a"), ProfileName::from("k")],
+        ..Default::default()
+    })
+    .expect("persist state");
+    crate::claude::force_link_profile_credentials(&ProfileName::from("a")).expect("link a");
+    let keychain = std::rc::Rc::new(crate::keychain::fake::FakeKeychain::arm(Some(&live_pair(
+        "a-acc", "a-ref",
+    ))));
+    let peer = std::rc::Rc::clone(&keychain);
+    crate::testutil::switch_race_seam::plant(move || {
+        peer.foreign_write(&live_pair("drain-foreign-acc", "drain-foreign-ref"));
+    });
+    let lines = crate::logline::LogLines::new();
+    let capture = lines.capture_here();
+    // The drain runs inside the daemon, whose lines carry its role.
+    let _daemon = crate::logline::StampOverride::new(true);
+
+    let queued = crate::daemon::tests::drain_queued_switch("k");
+
+    drop(capture);
+    assert_eq!(
+        queued,
+        vec!["k".to_string()],
+        "the refused switch stays queued"
+    );
+    assert_eq!(
+        lines.snapshot(),
+        vec![
+            "clauth daemon: the macOS Keychain holds a login no clauth account claims; left it in \
+             place"
+                .to_string(),
+            "clauth daemon: deferring switch to 'k': switch failed: the macOS Keychain holds a \
+             login no clauth account has saved; not signing out, so that login is not lost; save \
+             it first with:  clauth capture <name>"
+                .to_string(),
+        ]
+    );
+    assert!(
+        keychain
+            .bare_item()
+            .is_some_and(|item| item.contains("drain-foreign-ref")),
+        "the refused sign-out left the unsaved login in the item"
+    );
+    crate::testutil::switch_race_seam::assert_empty();
 }
 
 /// The prompt's save carries the login into the profile cached with the
@@ -8508,8 +8946,9 @@ fn the_rotation_mirror_tells_its_caller_the_guard_refused() {
         .trim_start();
     assert_eq!(
         returned,
-        "merge_and_put_reporting_at(SERVICE, &account()?, &login, Keep::Everything, |item| {\n        \
-         crate::claude::bare_item_may_be_replaced(item, None)\n    })",
+        "put_merged_at(\n        SERVICE,\n        &account,\n        &login,\n        \
+         Keep::Everything,\n        existing,\n        \
+         |item| crate::claude::bare_item_may_be_replaced(item, None),\n    )",
         "the mirror returns the reporting write's own answer, the guard deciding it"
     );
 }
@@ -8876,7 +9315,31 @@ fn a_startup_relink_refusal_asks_for_no_switch() {
             bare_item_owner_refusal(&ProfileName::from("cld0"), BareItemWriter::SignOut)
         ),
         "the macOS Keychain holds cld0's login, but cld0's saved login is mid-rotation or \
-         unreadable; not signing out, so that login is not lost; run the switch again in a minute"
+         unreadable; not signing out, so that login is not lost; try again in a minute"
+    );
+}
+
+/// A sign-out that only signs the item out (a delete, a log-out, a token
+/// clear, a logged-out shell's heal) runs no switch, so its refusals say to
+/// try again, not to run a switch again.
+#[test]
+fn a_sign_out_only_refusal_says_to_try_again() {
+    assert_eq!(
+        format!(
+            "{:#}",
+            bare_item_unplaced_refusal(BareItemWriter::SignOutOnly, "offline")
+        ),
+        "the macOS Keychain holds a login no clauth account has saved yet, and clauth could not \
+         look up its owner (offline); not signing out, so that login is not lost; try again once \
+         online"
+    );
+    assert_eq!(
+        format!(
+            "{:#}",
+            bare_item_owner_refusal(&ProfileName::from("cld0"), BareItemWriter::SignOutOnly)
+        ),
+        "the macOS Keychain holds cld0's login, but cld0's saved login is mid-rotation or \
+         unreadable; not signing out, so that login is not lost; try again in a minute"
     );
 }
 

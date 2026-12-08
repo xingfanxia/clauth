@@ -30,13 +30,24 @@
 //! never `Claude Code-credentials` itself, so persistence against CC's own item
 //! follows from the grant being per-item rather than from an observation.
 //!
-//! **A failed read never fails the write.** A locked keychain, an ACL refusal on
-//! a headless ssh session (`errSecInteractionNotAllowed`), or a dialog nobody
-//! answers inside [`security_deadline`] degrades to writing the incoming blob
-//! alone, and names the loss on the event line. Completing a switch is
-//! load-bearing where preserving MCP logins is a convenience, the same posture
-//! `claude.rs::carry_live_extra_best_effort` takes on the file path, and refusing
-//! instead would strand every headless macOS switch on the outgoing account.
+//! **A failed read stops a write unless the item is provably clauth's own.** A
+//! locked keychain, an ACL refusal on a headless ssh session
+//! (`errSecInteractionNotAllowed`), or a dialog nobody answers inside
+//! [`security_deadline`] leaves the bare item unread, and an unread item may
+//! hold a login no store saved. A write or sign-out over it lands only when the
+//! item's modified time still equals the one clauth recorded after its own last
+//! write ([`item_stamp_path`]; `security` prints it with the secret refused, on a
+//! locked keychain too, measured on macOS 27.0.1), or under a
+//! [`crate::claude::BareItemPlacement::replacing_unread`] permit: a person chose
+//! to lose what the item holds, or the writer is the daemon, where a refused
+//! switch strands every account on the outgoing one. A read that failed WITH
+//! BYTES — an unparseable item, the one failure that carries them — keeps the
+//! old rule for every writer but a capture: the bytes are quarantined first,
+//! then the write goes on, since nothing is lost. Any other failed read
+//! refuses with nothing written. A token rotation
+//! ([`keychain_mirror_rotation`]) and the namespaced per-session items keep the
+//! degrade instead: the incoming blob is written alone and the event line
+//! names the loss.
 //! `claude.rs` wires all of it behind `#[cfg(target_os = "macos")]` + [`enabled`].
 //!
 //! **A successful write is only believed once read back.** `add-generic-password`
@@ -52,8 +63,7 @@
 //! so retrying the switch re-runs the write. A read-back that cannot run at all
 //! (the hold's subprocess budget already spent, [`security_deadline`] expiry, a
 //! read refusal over ssh) leaves the write LANDED BUT UNVERIFIED and the switch
-//! COMPLETE: the same refusal-of-refusal a failed read takes, because an
-//! unverifiable write must not fail a completed switch.
+//! COMPLETE, because an unverifiable write must not fail a completed switch.
 //!
 //! **Unparseable bytes are quarantined, never destroyed.** A read that answers
 //! with bytes which are not the JSON object CC expects is usually a TRUNCATED
@@ -64,8 +74,8 @@
 //! and the sign-out that deletes it — park the raw bytes under
 //! `~/.clauth/keychain-quarantine/` first ([`quarantine_item_bytes`], the
 //! `atomic_write_600` posture the parked `mcp-logins.json` already holds) and
-//! name the file on the event line. The write or delete still lands: quarantine
-//! preserves the evidence, it does not refuse the switch.
+//! name the file on the event line, once the write or delete is going on:
+//! quarantine preserves the evidence, it does not refuse the switch.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -96,16 +106,25 @@ const SECURITY_BIN: &str = "/usr/bin/security";
 /// **10 s is the PER-CALL ceiling: the window one `security` invocation gets
 /// before it is killed** — on the read leg, the window an operator has to
 /// answer the one-time ACL dialog before the call gives up on them. A mirror
-/// is now THREE invocations (a read, then a write or delete, then the write's
-/// read-back verification, [`verify_write`]), where the deadlines above this
-/// were sized against two: `lock.rs`'s 25 s state-lock timeout and the daemon's
+/// is up to five invocations (a read, the attribute read a failed one
+/// takes, a write or delete, the attribute read recording a write to the bare
+/// item, and the write's read-back verification, [`verify_write`]); the
+/// record check beside an attribute read is a file read
+/// ([`recorded_as_ours`]). An adoption's precheck
+/// ([`refuse_unread_bare_item`]) adds to its relink's mirror, without a
+/// permit, its own secret read of the item, which the merge reads again (two
+/// secret reads for an adoption over a readable item), plus the attribute
+/// read a failed read without bytes takes; under a `replace` answer, the attribute read
+/// alone; under the daemon's unconditional permit, nothing. The
+/// deadlines above
+/// this were sized against two: `lock.rs`'s 25 s state-lock timeout and the daemon's
 /// 30 s `WATCHDOG_DEADLINE` sit against a 20 s mirror, and the daemon's
 /// comment says to bound this shell-out rather than loosen them. Inside a hold
 /// the clamp below still caps the AGGREGATE at that 20 s however many calls
 /// share it; the rotation mirror, which `oauth.rs` runs after its lock closure
 /// ends, spends the `runtime::KEYCHAIN_MIRROR_BUDGET` its landing arms past the
-/// hold, so the landing's four calls (the foreign gate's item read,
-/// [`item_login_state`], then the mirror's three) share 20 s there too.
+/// hold, so the landing's calls (the foreign gate's item read,
+/// [`item_login_state`], then the mirror's own) share 20 s there too.
 ///
 /// This is the PER-CALL ceiling only. What a waiting peer actually feels is the
 /// whole flock hold, and a hold can run more than one mirror
@@ -116,17 +135,17 @@ const SECURITY_BIN: &str = "/usr/bin/security";
 /// 22-29 ms and a `find-generic-password -w` 18-19 ms, so the happy path keeps a
 /// ~210x margin against either bound. A deadline only ever binds a stuck keychain,
 /// where both legs burn it. What the 10 s costs there is an operator with 10 s
-/// rather than 20 s to answer the one-time ACL dialog — the READ leg, which
-/// degrades to a login-only write and re-prompts next switch. The WRITE leg does
-/// not degrade: it fails the switch, so a locked keychain that prompts for a
-/// password rather than refusing outright has half as long to be answered before
-/// that.
+/// rather than 20 s to answer the one-time ACL dialog on the READ leg. The WRITE
+/// leg fails the switch, so a keychain that prompts for a password rather than
+/// refusing outright has half as long to be answered before that; a locked
+/// keychain's `add-generic-password -U` refuses outright, exit 36 with the item
+/// unchanged (measured on macOS 27.0.1).
 pub(crate) const SECURITY_TIMEOUT: Duration = Duration::from_secs(10);
 
 // `runtime::KEYCHAIN_MIRROR_BUDGET` still equals the READ+WRITE pair — the two
-// invocations a mirror was when it was derived. A landing now makes up to four
-// under it: the foreign gate's item read (`item_login_state`) before the pair,
-// and the read-back verification (`verify_write`) after it. A landing arms the
+// invocations a mirror was when it was derived. A landing makes more under
+// it: the foreign gate's item read (`item_login_state`) before the pair, and the
+// attribute read and the read-back verification (`verify_write`) after it. A landing arms the
 // budget past its hold, so each later call gets what the earlier ones left. It
 // is spelled
 // over there because this module is macOS-gated while that deadline is one
@@ -215,6 +234,11 @@ fn run_with_deadline_witnessing(
     stdin_payload: Option<&str>,
     on_spawn: impl FnOnce(u32) -> Result<()>,
 ) -> Result<Output> {
+    #[cfg(test)]
+    assert!(
+        !fake::armed(),
+        "a `security` call site reached a spawn with the fake Keychain armed"
+    );
     // A hold whose budget is spent clamps to zero. Refuse BEFORE the spawn: the
     // payload is written below before `deadline` even exists, so the write path
     // would otherwise hand the credential JSON to a process created only to be
@@ -428,9 +452,10 @@ fn put_transport(line_len: usize, value_len: usize) -> Result<PutTransport> {
 const EXIT_ITEM_NOT_FOUND: i32 = 44;
 
 /// Whether the live-credential paths in `claude.rs` route through the Keychain.
-/// `true` in the shipped binary; `false` under `cfg(test)` so the test suite
-/// keeps the file/symlink model and NEVER touches the operator's real
-/// `Claude Code-credentials` item. The CLI plumbing itself is covered by the KC-1
+/// `true` in the shipped binary; under `cfg(test)` only while
+/// `fake::FakeKeychain` is armed on the calling thread, so the test suite
+/// otherwise keeps the file/symlink model, and it NEVER touches the operator's
+/// real `Claude Code-credentials` item. The CLI plumbing itself is covered by the KC-1
 /// tests, which drive `read_blob_at` / `merge_and_put_at` / `put_blob_at` /
 /// `delete_at` on a throwaway service directly; the merge RULES they carry are
 /// pinned platform-independently where they live (`claude.rs`, `profile.rs`).
@@ -441,7 +466,339 @@ pub(crate) fn enabled() -> bool {
 
 #[cfg(test)]
 pub(crate) fn enabled() -> bool {
-    false
+    fake::armed()
+}
+
+/// The in-memory Keychain behind `cfg(test)`'s [`enabled`], for a test that
+/// drives a real entry point down the macOS path. Thread-local, so it arms the
+/// test's own thread and no other. The read, write and delete call sites
+/// consult it first; [`dump_keychain`] does not, so its census spawn trips
+/// [`run_with_deadline_witnessing`]'s panic while the fake is armed.
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{ExitStatus, Output};
+
+    type Items = HashMap<String, String>;
+
+    thread_local! {
+        static ITEMS: RefCell<Option<Items>> = const { RefCell::new(None) };
+        static READ_FAILURE: Cell<Option<i32>> = const { Cell::new(None) };
+        static FAILING_READS: Cell<usize> = const { Cell::new(0) };
+        static READS: Cell<usize> = const { Cell::new(0) };
+        static WRITES: Cell<u32> = const { Cell::new(0) };
+        static ATTRIBUTES_FAIL: Cell<bool> = const { Cell::new(false) };
+        static ATTRIBUTE_READS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Armed while alive. Restores what it displaced on drop, a panic unwind
+    /// included.
+    pub(crate) struct FakeKeychain {
+        prior: Option<Items>,
+        prior_read_failure: Option<i32>,
+        prior_failing_reads: usize,
+        prior_reads: usize,
+        prior_writes: u32,
+        prior_attributes_fail: bool,
+        prior_attribute_reads: usize,
+    }
+
+    impl FakeKeychain {
+        /// Arm with the bare item holding `item`, or absent.
+        pub(crate) fn arm(item: Option<&serde_json::Value>) -> Self {
+            let items = item
+                .map(|item| (super::SERVICE.to_string(), printed(&item.to_string())))
+                .into_iter()
+                .collect();
+            Self {
+                prior: ITEMS.replace(Some(items)),
+                prior_read_failure: READ_FAILURE.replace(None),
+                prior_failing_reads: FAILING_READS.replace(0),
+                prior_reads: READS.replace(0),
+                prior_writes: WRITES.replace(0),
+                prior_attributes_fail: ATTRIBUTES_FAIL.replace(false),
+                prior_attribute_reads: ATTRIBUTE_READS.replace(0),
+            }
+        }
+
+        /// From here on every read fails as a locked keychain's does: exit 36,
+        /// nothing on stderr. Writes still land.
+        pub(crate) fn lock_reads(&self) {
+            self.fail_reads(36);
+        }
+
+        /// From here on every read fails with exit `code`, nothing on stderr.
+        /// Writes still land.
+        pub(crate) fn fail_reads(&self, code: i32) {
+            READ_FAILURE.set(Some(code));
+        }
+
+        /// The next `count` reads fail with exit 1, nothing on stderr, and every
+        /// read after them answers: a transient failure. Writes still land.
+        pub(crate) fn fail_next_reads(&self, count: usize) {
+            FAILING_READS.set(count);
+        }
+
+        /// From here on an attribute read fails too: `security` itself cannot
+        /// run, so no modified time answers.
+        pub(crate) fn fail_attribute_reads(&self) {
+            ATTRIBUTES_FAIL.set(true);
+        }
+
+        /// Another program writes the bare item: its modified time moves, and
+        /// clauth records nothing.
+        pub(crate) fn foreign_write(&self, item: &serde_json::Value) {
+            assert!(
+                write(super::SERVICE, &item.to_string()),
+                "the fake is armed"
+            );
+        }
+
+        /// The bare item's bytes, as `security -w` would print them.
+        pub(crate) fn bare_item(&self) -> Option<String> {
+            ITEMS.with_borrow(|items| items.as_ref()?.get(super::SERVICE).cloned())
+        }
+
+        /// How many reads this fake has answered, failed ones included.
+        pub(crate) fn reads(&self) -> usize {
+            READS.get()
+        }
+
+        /// How many attribute (modified-time) reads this fake has answered,
+        /// failed ones included.
+        pub(crate) fn attribute_reads(&self) -> usize {
+            ATTRIBUTE_READS.get()
+        }
+    }
+
+    impl Drop for FakeKeychain {
+        fn drop(&mut self) {
+            ITEMS.set(self.prior.take());
+            READ_FAILURE.set(self.prior_read_failure);
+            FAILING_READS.set(self.prior_failing_reads);
+            READS.set(self.prior_reads);
+            WRITES.set(self.prior_writes);
+            ATTRIBUTES_FAIL.set(self.prior_attributes_fail);
+            ATTRIBUTE_READS.set(self.prior_attribute_reads);
+        }
+    }
+
+    /// `json` as `security -w` prints it.
+    fn printed(json: &str) -> String {
+        format!("{json}\n")
+    }
+
+    pub(super) fn armed() -> bool {
+        ITEMS.with_borrow(Option::is_some)
+    }
+
+    /// The read's answer at `service` when armed: an inner `None` is an absent
+    /// item.
+    pub(super) fn read(service: &str) -> Option<anyhow::Result<Option<String>>> {
+        let item = ITEMS.with_borrow(|items| Some(items.as_ref()?.get(service).cloned()))?;
+        READS.set(READS.get() + 1);
+        let transient = || {
+            let left = FAILING_READS.get();
+            (left > 0).then(|| {
+                FAILING_READS.set(left - 1);
+                1
+            })
+        };
+        if let Some(code) = READ_FAILURE.get().or_else(transient) {
+            let failed = Output {
+                status: ExitStatus::from_raw(code << 8),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            };
+            return Some(Err(super::security_error(super::SecurityOp::Read, &failed)));
+        }
+        Some(Ok(item))
+    }
+
+    /// The modified time `security` would print for the item at `service`
+    /// when armed, in its own format: every write moves it, a read never does,
+    /// and a failed secret read does not stop it. An inner `None` is an absent
+    /// item.
+    pub(super) fn modified_time(service: &str) -> Option<anyhow::Result<Option<String>>> {
+        let present = ITEMS.with_borrow(|items| Some(items.as_ref()?.contains_key(service)))?;
+        ATTRIBUTE_READS.set(ATTRIBUTE_READS.get() + 1);
+        if ATTRIBUTES_FAIL.get() {
+            return Some(Err(anyhow::anyhow!("security could not run")));
+        }
+        Some(Ok(present.then(|| {
+            format!("{}Z", 20_261_106_000_000_u64 + u64::from(WRITES.get()))
+        })))
+    }
+
+    /// Store `json` as the item at `service`; `false` when disarmed.
+    pub(super) fn write(service: &str, json: &str) -> bool {
+        ITEMS.with_borrow_mut(|items| {
+            items.as_mut().is_some_and(|items| {
+                items.insert(service.to_string(), printed(json));
+                WRITES.set(WRITES.get() + 1);
+                true
+            })
+        })
+    }
+
+    /// Drop the item at `service`; `false` when disarmed.
+    pub(super) fn delete(service: &str) -> bool {
+        ITEMS.with_borrow_mut(|items| {
+            items.as_mut().is_some_and(|items| {
+                items.remove(service);
+                true
+            })
+        })
+    }
+}
+
+/// The `mdat` value of the attributes `security find-generic-password` prints
+/// without `-w`: `YYYYMMDDHHMMSSZ`, one-second resolution. The line reads
+/// `"mdat"<timedate>=0x<hex>  "<value>\000"`, the real print ending the value
+/// with a literal NUL byte (the hex's `00`), which the parse strips.
+fn parse_mdat(attributes: &str) -> Option<&str> {
+    let line = attributes
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("\"mdat\"<timedate>="))?;
+    let (_, printed) = line.split_once('"')?;
+    printed
+        .split(['\\', '"'])
+        .next()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.strip_suffix('\0').unwrap_or(v))
+}
+
+/// Where clauth records the bare item's modified time after its own last write.
+fn item_stamp_path() -> Result<PathBuf> {
+    Ok(crate::profile::clauth_dir()?.join("keychain-item-stamp"))
+}
+
+/// The item's modified time, read with its secret left alone, so a read the
+/// keychain refuses still answers. `Ok(None)` when no item exists (exit 44).
+fn item_modified_at(service: &str, account: &str) -> Result<Option<String>> {
+    #[cfg(test)]
+    if let Some(modified) = fake::modified_time(service) {
+        return modified;
+    }
+    let mut cmd = Command::new(SECURITY_BIN);
+    cmd.args(["find-generic-password", "-s", service, "-a", account]);
+    let output = run_with_deadline(cmd, security_deadline(), None)
+        .with_context(|| format!("failed to run {SECURITY_BIN} find-generic-password"))?;
+    if output.status.code() == Some(EXIT_ITEM_NOT_FOUND) {
+        return Ok(None);
+    }
+    if !output.status.success() {
+        return Err(security_error(SecurityOp::Read, &output));
+    }
+    parse_mdat(&String::from_utf8_lossy(&output.stdout))
+        .map(|mdat| Some(mdat.to_string()))
+        .with_context(|| format!("{SECURITY_BIN} printed no modified time for the item"))
+}
+
+/// Whether the unread item at `(service, account)` is provably what clauth's
+/// last write left, or gone: its modified time equals the record. An unread
+/// attribute, or no record, proves nothing.
+fn unread_item_unchanged(service: &str, account: &str) -> bool {
+    match item_modified_at(service, account) {
+        Ok(None) => true,
+        Ok(Some(modified)) => recorded_as_ours(&modified),
+        Err(_) => false,
+    }
+}
+
+/// Whether the record of clauth's last bare-item write names `modified`:
+/// a file read alone, for a check that already read the attribute.
+fn recorded_as_ours(modified: &str) -> bool {
+    item_stamp_path()
+        .and_then(|path| Ok(std::fs::read_to_string(path)?))
+        .is_ok_and(|recorded| recorded == modified)
+}
+
+/// Whether a write may go on over the item at `(service, account)`, whose read
+/// failed: a namespaced item keeps the degrade, and the bare one needs a
+/// [`crate::claude::BareItemPlacement`] permit — the daemon's unconditional
+/// one, or a person's answer bound to the item's modified time, which lets the
+/// write go while the item's modified time still equals it or the record
+/// proves the item clauth's own — or [`unread_item_unchanged`]. An absent item
+/// stays a write, an unreadable attribute stays a refusal. Exit 44 at the
+/// write (no item left to lose) stays a write.
+fn unread_item_may_go(service: &str, account: &str) -> bool {
+    if service != SERVICE {
+        return true;
+    }
+    match crate::claude::bare_item_replace_permit() {
+        crate::claude::UnreadPermit::Unconditional => true,
+        crate::claude::UnreadPermit::Answer(as_of) => match item_modified_at(service, account) {
+            Ok(None) => true,
+            Ok(Some(current)) => {
+                as_of.is_some_and(|bound| bound == current) || recorded_as_ours(&current)
+            }
+            Err(_) => false,
+        },
+        crate::claude::UnreadPermit::Unanswered => unread_item_unchanged(service, account),
+    }
+}
+
+/// Whether a failed read brought the item's raw bytes: an unparseable read,
+/// the one failure that has bytes to preserve.
+pub(crate) fn read_failed_with_bytes(e: &anyhow::Error) -> bool {
+    carried_raw(e).is_some()
+}
+
+/// The bare item's modified time, for a question about to be raised: `None`
+/// when the attribute read gives nothing, so a `replace` answer binds to
+/// nothing and the record alone decides
+/// ([`crate::claude::UnreadPermit::Answer`]).
+pub(crate) fn unread_bare_item_modified_at() -> Option<String> {
+    account()
+        .ok()
+        .and_then(|account| item_modified_at(SERVICE, &account).ok().flatten())
+}
+
+/// [`unread_item_unchanged`] over the bare item, for a settle whose read failed.
+pub(crate) fn unread_bare_item_unchanged() -> bool {
+    account().is_ok_and(|account| unread_item_unchanged(SERVICE, &account))
+}
+
+/// The adoption's precheck under the state flock: refuse while the bare item
+/// cannot be read and [`unread_item_may_go`] says no, so a refusal lands with
+/// nothing moved. Under a permit it makes no secret read: the daemon's
+/// unconditional one lets the write go, and a person's `replace` answer goes
+/// while the attribute read finds no item, or the item's modified time still
+/// equals the one its question read, or the record proves the item clauth's
+/// own; the write's own install then reads the item. Without a permit it
+/// reads the item for this refusal alone, and the install reads it again at
+/// its merge: a read that answers (an item, or that there is none) goes on
+/// for the install to judge, a failed read with bytes goes on through the
+/// install's quarantine, and any other failed read goes on only while the
+/// attribute read finds no item or the record proves the item clauth's own.
+/// An attribute read that fails refuses on every arm that takes one.
+pub(crate) fn refuse_unread_bare_item() -> Result<()> {
+    let account = account()?;
+    let refusal =
+        || crate::claude::BareItemUnplaced::Unread.refusal(crate::claude::bare_item_writer());
+    if !matches!(
+        crate::claude::bare_item_replace_permit(),
+        crate::claude::UnreadPermit::Unanswered
+    ) {
+        return if unread_item_may_go(SERVICE, &account) {
+            Ok(())
+        } else {
+            Err(refusal())
+        };
+    }
+    let read = read_blob_at(SERVICE, &account);
+    // A read that failed WITH BYTES keeps the old rule: the write goes on, and
+    // the install quarantines the bytes before it overwrites them.
+    if let Err(e) = &read
+        && !read_failed_with_bytes(e)
+        && !unread_item_may_go(SERVICE, &account)
+    {
+        return Err(refusal());
+    }
+    Ok(())
 }
 
 /// The Keychain `account` Claude Code stores its credential blob under: the OS
@@ -456,6 +813,10 @@ pub(crate) fn enabled() -> bool {
 /// `claudeAiOauth` inside it (traced on 2.1.210 and
 /// 2.1.227), which is what makes the read-modify-write below necessary.
 fn account() -> Result<String> {
+    #[cfg(test)]
+    if fake::armed() {
+        return Ok("fake-keychain-account".to_string());
+    }
     std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .context("cannot determine macOS login name ($USER/$LOGNAME unset) for Keychain access")
@@ -498,6 +859,10 @@ fn read_raw_at_witnessing(
     account: &str,
     on_spawn: impl FnOnce(u32) -> Result<()>,
 ) -> Result<Option<String>> {
+    #[cfg(test)]
+    if let Some(read) = fake::read(service) {
+        return read;
+    }
     let mut cmd = Command::new(SECURITY_BIN);
     cmd.args(["find-generic-password", "-s", service, "-a", account, "-w"]);
     let output = run_with_deadline_witnessing(cmd, security_deadline(), None, on_spawn)
@@ -666,32 +1031,49 @@ fn quarantine_tail(quarantined: &Result<PathBuf>) -> String {
     }
 }
 
-/// The item's current contents for a merge. An absent item is the first-write
-/// case and merges as `None` quietly; a read that FAILS also merges as `None`,
-/// but names the loss on the event line first (module doc: the write still
-/// lands, because a refused switch is worse than a lost MCP login). A read
-/// that failed WITH BYTES quarantines them before returning — the overwrite
-/// below is exactly what would otherwise destroy them (#66/#76).
-fn blob_to_merge_with(service: &str, account: &str) -> Option<Value> {
-    match read_blob_at(service, account) {
-        Ok(blob) => blob,
-        Err(e) => {
-            match carried_raw(&e) {
-                Some(raw) => logline!(
-                    "clauth: could not read the macOS Keychain login before replacing it ({e:#}). \
-                     The MCP server logins it held are replaced by whatever this profile last \
-                     stored, which on macOS is older than the item's own set. Their {}",
-                    quarantine_tail(&quarantine_item_bytes(service, raw))
-                ),
-                None => logline!(
-                    "clauth: could not read the macOS Keychain login before replacing it ({e:#}). \
-                     The MCP server logins it held are replaced by whatever this profile last \
-                     stored, which on macOS is older than the item's own set: re-authenticate \
-                     any MCP server that reports a signed-out session, and any that starts failing"
-                ),
-            }
-            None
-        }
+/// A write is going on over an item whose read failed, so it merges as `None`:
+/// name the loss on the event line. A read that failed WITH BYTES quarantines
+/// them first — the overwrite is exactly what would otherwise destroy them
+/// (#66/#76).
+fn note_merge_over_failed_read(service: &str, e: &anyhow::Error) {
+    match carried_raw(e) {
+        Some(raw) => logline!(
+            "clauth: could not read the macOS Keychain login before replacing it ({e:#}). \
+             The MCP server logins it held are replaced by whatever this profile last \
+             stored, which on macOS is older than the item's own set. Their {}",
+            quarantine_tail(&quarantine_item_bytes(service, raw))
+        ),
+        None => logline!(
+            "clauth: could not read the macOS Keychain login before replacing it ({e:#}). \
+             The MCP server logins it held are replaced by whatever this profile last \
+             stored, which on macOS is older than the item's own set: re-authenticate \
+             any MCP server that reports a signed-out session, and any that starts failing"
+        ),
+    }
+}
+
+/// The key both login blocks live under, and the one `merge_write`'s skip
+/// compares differently from every other key.
+const LOGIN: &str = "claudeAiOauth";
+
+/// Whether two login blocks are equal ignoring null-valued keys. A modelled
+/// `Option` field serializes with `skip_serializing_if`, so a captured store's
+/// typed round trip drops a null-valued key (`"subscriptionType": null`) the
+/// item's own block still holds, and a byte compare reads two blocks of the
+/// same login as different logins. A null-valued key models nothing, so the
+/// drop changes nothing the switch must respect. A non-object block keeps the
+/// plain equality: it carries no keys to drop, and its shape is whatever an
+/// unparseable or hand-edited item left.
+fn login_values_equal(a: &Value, b: &Value) -> bool {
+    let strip = |obj: &serde_json::Map<String, Value>| {
+        obj.iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<serde_json::Map<String, Value>>()
+    };
+    match (a.as_object(), b.as_object()) {
+        (Some(a_obj), Some(b_obj)) => strip(a_obj) == strip(b_obj),
+        _ => a == b,
     }
 }
 
@@ -702,14 +1084,14 @@ fn blob_to_merge_with(service: &str, account: &str) -> Option<Value> {
 /// module still guards them.
 ///
 /// [`Keep::CarriedOnly`] widens to [`Keep::Everything`] when the item already
-/// holds the exact login being installed. That is a relink rather than a switch:
-/// the account cannot have changed, so dropping its own org id and device token
-/// would be a loss with no wrong-account risk to justify it. A login that
-/// DIFFERS still takes the allowlist, including a rotation of the same account,
-/// which this cannot recognise (`oauth.rs`'s mirror passes `Everything`
-/// explicitly because only it holds that knowledge).
+/// holds the login being installed, null-valued keys aside
+/// ([`login_values_equal`]). That is a relink rather than a switch: the account
+/// cannot have changed, so dropping its own org id and device token would be a
+/// loss with no wrong-account risk to justify it. A login that DIFFERS still
+/// takes the allowlist, including a rotation of the same account, which this
+/// cannot recognise (`oauth.rs`'s mirror passes `Everything` explicitly because
+/// only it holds that knowledge).
 fn merged_blob(incoming: &Value, existing: Option<&Value>, keep: Keep) -> Value {
-    const LOGIN: &str = "claudeAiOauth";
     let mut out = incoming.clone();
     // A NON-EMPTY access token on both sides, never mere key presence: Claude
     // Code's logged-out shell is a login block with the tokens blanked, and two
@@ -726,7 +1108,12 @@ fn merged_blob(incoming: &Value, existing: Option<&Value>, keep: Keep) -> Value 
     };
     let same_login = live_token(Some(&out)).is_some()
         && live_token(Some(&out)) == live_token(existing)
-        && existing.and_then(|e| e.get(LOGIN)) == out.get(LOGIN);
+        && match (existing.and_then(|e| e.get(LOGIN)), out.get(LOGIN)) {
+            (Some(existing_login), Some(out_login)) => {
+                login_values_equal(existing_login, out_login)
+            }
+            _ => false,
+        };
     match keep {
         Keep::Everything => crate::profile::preserve_extra_blocks(&mut out, existing),
         Keep::CarriedOnly if same_login => {
@@ -770,7 +1157,10 @@ fn merge_and_put_at(service: &str, account: &str, incoming: &Value, keep: Keep) 
 /// Merge `incoming` over whatever the item at `(service, account)` already holds
 /// (per `keep`) and write the result back. The read leg is what keeps CC's
 /// sibling blocks alive across the `-U` replace; see the module doc for the ACL
-/// prompt it costs and the posture when it fails.
+/// prompt it costs and the posture when it fails: a failed read of the bare item
+/// refuses here unless it failed with bytes (an unparseable item, whose
+/// quarantine saves them) or [`unread_item_may_go`] lets the write on, merging
+/// as `None`.
 ///
 /// Whether a write happens at all is [`merge_write`]'s call, which is where the
 /// skip and its reasons live.
@@ -779,9 +1169,11 @@ fn merge_and_put_at(service: &str, account: &str, incoming: &Value, keep: Keep) 
 /// can save what the write is about to replace
 /// into the store of the account it belongs to (`claude::sync_item_into_its_store`)
 /// whether or not the write then lands, and refuse the write by returning
-/// `false` (`claude::bare_item_may_be_replaced`: the item holds a login no
-/// store has saved). Not called over an item that is absent or could not be
-/// read. `Ok(false)` when `on_read` refused, else `Ok(true)`.
+/// `false` (an install passes `claude::bare_item_may_take_source` — the
+/// store holds the item's own login, or `bare_item_may_be_replaced` finds one
+/// no store saved — and a sign-out passes `bare_item_may_be_replaced` alone).
+/// Not called over an item that is absent or could not be read. `Ok(false)`
+/// when `on_read` refused, else `Ok(true)`.
 fn merge_and_put_reporting_at(
     service: &str,
     account: &str,
@@ -789,7 +1181,43 @@ fn merge_and_put_reporting_at(
     keep: Keep,
     on_read: impl FnOnce(&Value) -> bool,
 ) -> Result<bool> {
-    let existing = blob_to_merge_with(service, account);
+    let read = read_blob_at(service, account);
+    let existing = match read {
+        Ok(existing) => existing,
+        // A read that failed WITH BYTES keeps the old rule: quarantine first
+        // (inside the note), then write.
+        Err(e) if read_failed_with_bytes(&e) => {
+            note_merge_over_failed_read(service, &e);
+            None
+        }
+        Err(e) if unread_item_may_go(service, account) => {
+            note_merge_over_failed_read(service, &e);
+            None
+        }
+        Err(e) => {
+            let writer = crate::claude::bare_item_writer();
+            if matches!(
+                writer,
+                crate::claude::BareItemWriter::Capture | crate::claude::BareItemWriter::HeldCapture
+            ) {
+                return Err(crate::claude::unread_item_capture_refusal(e));
+            }
+            return Err(crate::claude::bare_item_sink_refusal(writer));
+        }
+    };
+    put_merged_at(service, account, incoming, keep, existing, on_read)
+}
+
+/// The write half of a read-modify-write, over the item `existing` as read:
+/// [`merge_and_put_reporting_at`]'s `on_read`, skip and return value.
+fn put_merged_at(
+    service: &str,
+    account: &str,
+    incoming: &Value,
+    keep: Keep,
+    existing: Option<Value>,
+    on_read: impl FnOnce(&Value) -> bool,
+) -> Result<bool> {
     if let Some(item) = existing.as_ref()
         && !on_read(item)
     {
@@ -811,7 +1239,7 @@ fn merge_and_put_reporting_at(
 }
 
 /// The object [`merge_and_put_reporting_at`] must write, or `None` when the merge
-/// reproduces the item byte for byte and the write is skipped.
+/// reproduces the item and the write is skipped.
 ///
 /// Split out of the IO so the skip is pinned without a Keychain — it is the one
 /// decision in this module that costs nothing when wrong in the cheap direction
@@ -825,15 +1253,37 @@ fn merge_and_put_reporting_at(
 /// active profile on a tick, so the common call installs a login the item already
 /// holds, and each avoided write is one fewer `security` subprocess drawing on a
 /// budget the whole lock hold shares ([`security_deadline`]). A read that FAILED
-/// merges as `None` (`blob_to_merge_with`), which compares equal to no blob, so
-/// that path always writes — losing the item's siblings is the accepted cost of
-/// completing the switch, and skipping the write would lose the LOGIN too.
+/// and was let on ([`unread_item_may_go`]) merges as `None`, which compares equal
+/// to no blob, so that path always writes: the item's siblings are the accepted
+/// cost of a write clauth proved its own or was told to make.
 fn merge_write(incoming: &Value, existing: Option<&Value>, keep: Keep) -> Option<Value> {
     let blob = merged_blob(incoming, existing, keep);
-    if existing == Some(&blob) {
+    if existing.is_some_and(|item| blobs_equal_ignoring_null_login(item, &blob)) {
         return None;
     }
     Some(blob)
+}
+
+/// Whether two blobs are equal everywhere but for null-valued keys inside their
+/// login blocks: [`merged_blob`] widens the carry on a login that matches
+/// ignoring nulls, and writing the item only to drop those keys costs a
+/// subprocess and changes nothing the item serves. Everything outside the
+/// login block still compares byte for byte.
+fn blobs_equal_ignoring_null_login(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(a_obj), Some(b_obj)) = (a.as_object(), b.as_object()) else {
+        return false;
+    };
+    if a_obj.len() != b_obj.len() {
+        return false;
+    }
+    a_obj.iter().all(|(key, a_value)| match b_obj.get(key) {
+        Some(b_value) if key == LOGIN => login_values_equal(a_value, b_value),
+        Some(b_value) => a_value == b_value,
+        None => false,
+    })
 }
 
 /// The `security -i` command line that writes `json` at `(service, account)`:
@@ -986,8 +1436,7 @@ fn disposition_verdict(disposition: &WriteDisposition) -> Result<()> {
 /// and fails the write; `Vanished` fails it — a write known corrupt must not
 /// complete a switch, and the profile store still holds the intended login so
 /// the retry is safe. `Unverified` names the write as landed but unverified
-/// and lets it stand: the module's completing-the-switch posture, applied to
-/// a write whose only failure is that nobody could check it.
+/// and lets it stand: its only failure is that nobody could check it.
 fn verify_write(service: &str, account: &str, written: &str) -> Result<()> {
     let disposition = write_disposition(verify_outcome(read_raw_at(service, account), written));
     let verdict = disposition_verdict(&disposition);
@@ -1060,7 +1509,7 @@ fn verify_write(service: &str, account: &str, written: &str) -> Result<()> {
 /// own one-time grant.
 ///
 /// A write that reports success is then VERIFIED: the item is read back raw
-/// and byte-compared against the JSON just sent ([`verify_write`]). The tool's
+/// and byte-compared against the JSON just sent ([`stamp_and_verify_write`]). The tool's
 /// exit code alone proved nothing — the `-i` truncation the transport ceilings
 /// exist to prevent exited 0 while the item held cut-off JSON. A byte-equal
 /// read-back is the only silent success; different bytes or an absent item
@@ -1070,6 +1519,10 @@ fn verify_write(service: &str, account: &str, written: &str) -> Result<()> {
 /// that arm must not fail the write).
 fn put_blob_at(service: &str, account: &str, blob: &Value) -> Result<()> {
     let json = serde_json::to_string(blob).context("failed to serialize the Keychain item")?;
+    #[cfg(test)]
+    if fake::write(service, &json) {
+        return stamp_and_verify_write(service, account, &json);
+    }
     let line = add_generic_password_line(service, account, &json)?;
     // Past `-i`'s line ceiling the tokenizer truncates the value instead of
     // refusing, so the transport is chosen by size, not by preference.
@@ -1106,13 +1559,51 @@ fn put_blob_at(service: &str, account: &str, blob: &Value) -> Result<()> {
     if !output.status.success() {
         return Err(security_error(SecurityOp::Write, &output));
     }
-    verify_write(service, account, &json)
+    stamp_and_verify_write(service, account, &json)
+}
+
+/// [`verify_write`], and for the bare item the record [`unread_item_unchanged`]
+/// proves against. The modified time is read BEFORE the verify, so a write
+/// another program lands right after this one reads back as different bytes
+/// instead of reaching the record. A time or a record that fails costs the next
+/// write over an unread item a question, never this write.
+fn stamp_and_verify_write(service: &str, account: &str, written: &str) -> Result<()> {
+    let modified = (service == SERVICE).then(|| item_modified_at(service, account));
+    verify_write(service, account, written)?;
+    let recorded = match modified {
+        None | Some(Ok(None)) => Ok(()),
+        Some(Err(e)) => Err(e),
+        Some(Ok(Some(modified))) => item_stamp_path().and_then(|path| {
+            crate::profile::atomic_write_600(&path, modified)
+                .with_context(|| format!("failed to write {}", path.display()))
+        }),
+    };
+    if let Err(e) = recorded {
+        logline!(
+            "clauth: could not record the macOS Keychain item's modified time ({e:#}); the next \
+             write over an item clauth cannot read asks first"
+        );
+    }
+    Ok(())
 }
 
 /// Delete the item at `(service, account)` via `security delete-generic-password`.
-/// Idempotent — a missing item (exit 44) is `Ok`.
+/// Idempotent — a missing item (exit 44) is `Ok`. Deleting the bare item ends the
+/// record of clauth's last write to it.
 fn delete_at(service: &str, account: &str) -> Result<()> {
-    delete_at_witnessing(service, account, |_| Ok(()))
+    delete_at_witnessing(service, account, |_| Ok(()))?;
+    if service == SERVICE {
+        let forgotten = item_stamp_path().and_then(|path| match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("failed to remove {}", path.display()))
+            }
+            _ => Ok(()),
+        });
+        if let Err(e) = forgotten {
+            logline!("clauth: could not forget the macOS Keychain item's modified time: {e:#}");
+        }
+    }
+    Ok(())
 }
 
 /// [`delete_at`] with the spawn hook — the guarded delete's delete leg
@@ -1123,6 +1614,10 @@ fn delete_at_witnessing(
     account: &str,
     on_spawn: impl FnOnce(u32) -> Result<()>,
 ) -> Result<()> {
+    #[cfg(test)]
+    if fake::delete(service) {
+        return Ok(());
+    }
     let mut cmd = Command::new(SECURITY_BIN);
     cmd.args(["delete-generic-password", "-s", service, "-a", account]);
     let output = run_with_deadline_witnessing(cmd, security_deadline(), None, on_spawn)
@@ -1418,7 +1913,8 @@ pub(crate) fn classified_exit(e: &anyhow::Error) -> crate::claude::SecurityExitC
 /// `on_replaced` gets the item this is about to replace, as read, before the
 /// write, and leaves the item unwritten by returning `false`
 /// ([`merge_and_put_reporting_at`]). `Ok(true)` when the item holds `store`
-/// now.
+/// now. Refuses an item it could not read and cannot prove its own
+/// ([`unread_item_may_go`]).
 pub(crate) fn keychain_install(
     store: &Value,
     on_replaced: impl FnOnce(&Value) -> bool,
@@ -1503,13 +1999,25 @@ fn install_at(
 /// between the two reads is caught here: the write leaves an item holding a
 /// login no store saved ([`crate::claude::bare_item_may_be_replaced`]). The
 /// predecessor this rotation replaced is in the spent record, so the guard
-/// passes it. `Ok(false)` when the guard refused and left the item whole (it
-/// logs why), else `Ok(true)`.
+/// passes it. A read that fails here, past the gate's own, keeps the degrade:
+/// nobody started a rotation, so nobody can answer for it, and a refused mirror
+/// leaves the item serving a bearer the rotation already replaced. `Ok(false)`
+/// when the guard refused and left the item whole (it logs why), else `Ok(true)`.
 pub(crate) fn keychain_mirror_rotation(creds: &ClaudeCredentials) -> Result<bool> {
     let login = serde_json::to_value(creds).context("failed to serialize Claude credentials")?;
-    merge_and_put_reporting_at(SERVICE, &account()?, &login, Keep::Everything, |item| {
-        crate::claude::bare_item_may_be_replaced(item, None)
-    })
+    let account = account()?;
+    let existing = read_blob_at(SERVICE, &account).unwrap_or_else(|e| {
+        note_merge_over_failed_read(SERVICE, &e);
+        None
+    });
+    put_merged_at(
+        SERVICE,
+        &account,
+        &login,
+        Keep::Everything,
+        existing,
+        |item| crate::claude::bare_item_may_be_replaced(item, None),
+    )
 }
 
 /// What a read of the real `Claude Code-credentials` item's login tells the
@@ -1610,7 +2118,10 @@ fn login_blob_is_ours(blob: Option<&Value>, ours: &[&str]) -> bool {
 /// drops the design login too ([`crate::claude::sign_out_keeps_non_login_keys`]).
 /// Neither is called over an item that is absent or could not be read.
 /// `Ok(true)` when the item is signed out, `Ok(false)` when it was left as it
-/// was (`may_replace`, or the locked-keychain skip).
+/// was (`may_replace`, or the locked-keychain skip). A failed read that
+/// brought bytes back deletes the item, quarantining them first; any other
+/// failed read deletes it only where [`unread_item_may_go`] lets the write go,
+/// and refuses otherwise.
 pub(crate) fn keychain_sign_out(
     preserve: bool,
     may_replace: impl FnOnce(&Value) -> bool,
@@ -1833,8 +2344,10 @@ pub(crate) fn failed_on_locked_keychain(e: &anyhow::Error) -> bool {
 }
 
 /// A sign-out over an item whose read FAILED: skip over the classified
-/// locked-keychain transient, otherwise delete the item, quarantining its raw
-/// bytes first whenever the read brought any back. Shared by
+/// locked-keychain transient, refuse what [`unread_item_may_go`] does not let on
+/// — a read that failed WITH BYTES (an unparseable item) always goes on, the
+/// old rule's save — otherwise delete the item, quarantining its raw bytes
+/// first whenever the read brought any back. Shared by
 /// [`sign_out_saving_at`] (whose doc carries the reasoning) and
 /// [`keychain_hand_off_for_config_dir`], so the two cannot drift apart.
 fn sign_out_over_failed_read(
@@ -1848,6 +2361,13 @@ fn sign_out_over_failed_read(
              item was left untouched; retry the operation once the keychain is unlocked"
         );
         return Ok(SignOutOutcome::SkippedLocked);
+    }
+    // A read that failed WITH BYTES keeps the old rule: the quarantine below
+    // saves the bytes before the delete.
+    if !read_failed_with_bytes(e) && !unread_item_may_go(service, account) {
+        return Err(
+            crate::claude::BareItemUnplaced::Unread.refusal(crate::claude::BareItemWriter::SignOut)
+        );
     }
     match carried_raw(e) {
         Some(raw) => logline!(
@@ -1903,18 +2423,19 @@ pub(crate) enum SignOutOutcome {
 /// holding nothing else is deleted outright, which keeps the clean-absence
 /// state this had before the strip. Idempotent, and an absent item is success.
 ///
-/// A read that fails deletes instead: whatever it could not preserve is worth
-/// less than the item continuing to authenticate an account the operator just
-/// switched away from. One exception, decided by
+/// A read that fails stops here unless [`unread_item_may_go`] lets the sign-out
+/// on, and then deletes instead, the item being clauth's own write, or a person
+/// or the daemon having accepted the loss. One case comes first, decided by
 /// [`crate::claude::failed_read_degrades_to_delete`]: a read refused by a
 /// locked keychain (the classified exit-36 transient) says nothing about the
 /// item's bytes, so it must not read as empty — that exact shape deleted a
 /// live login in the field (2026-09-12, an ssh session). The skip leaves the
-/// item untouched and says so on the event line; a re-run of the switch or
-/// clear signs out for real once the keychain unlocks, which is recoverable
-/// where the delete is not. A read that failed WITH BYTES quarantines them
-/// first ([`quarantine_item_bytes`]) — the delete still removes the login, but
-/// the evidence survives it, and the event line says where.
+/// item untouched and says so on the event line, so an account delete keeps
+/// working over ssh; a re-run of the switch or clear signs out for real once the
+/// keychain unlocks, which is recoverable where the delete is not. A read that
+/// failed WITH BYTES quarantines them first ([`quarantine_item_bytes`]) — the
+/// delete still removes the login, but the evidence survives it, and the event
+/// line says where.
 ///
 /// `read` is the caller's [`read_blob_at`] of the item, so a caller can judge
 /// the item it read before anything here acts on it ([`sign_out_unless_at`]).
@@ -1927,10 +2448,10 @@ fn sign_out_saving_at(
 ) -> Result<SignOutOutcome> {
     // The two `None` cases part here rather than sharing an early return: an
     // absent item is already signed out and says nothing, while a read that
-    // FAILED takes the most destructive branch there is, deleting the item
-    // whole — now with its raw bytes quarantined first whenever the read
-    // brought any back (#66/#76), and not at all over the classified
-    // locked-keychain transient.
+    // FAILED can take the most destructive branch there is, deleting the item
+    // whole — with its raw bytes quarantined first whenever the read brought
+    // any back (#66/#76), and not at all over the classified locked-keychain
+    // transient or an item nothing lets it delete.
     let mut blob = match read {
         Ok(None) => return delete_at(service, account).map(|_| SignOutOutcome::SignedOut),
         Ok(Some(blob)) => blob,

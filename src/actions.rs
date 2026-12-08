@@ -203,8 +203,10 @@ impl std::error::Error for DeepRefusal {}
 
 /// A switch that skipped the AUTH-1 gate and then, under its state hold, found
 /// it would install the target's STORED login (the relink fires, or the target
-/// is no longer active on disk): the caller must run the gate and retry once.
-/// Carried through [`anyhow::Error`], downcast by the three entry points.
+/// is no longer active on disk): the CLI, REST/MCP and TUI callers run the
+/// gate and retry once; the daemon's switch drain re-queues for its next drain
+/// to re-derive. Carried through [`anyhow::Error`], downcast by each entry
+/// point that skips the gate.
 #[derive(Debug)]
 pub(crate) struct GateNeeded;
 
@@ -470,8 +472,10 @@ pub(crate) fn switch_profile_locked(config: &mut AppConfig, name: &ProfileName) 
 /// wrapper. `gated` names whether the caller ran the AUTH-1 gate: under the
 /// hold a `gated: false` switch that would install `name`'s STORED login (the
 /// relink fires, or the target is no longer active on disk) changes nothing
-/// and returns [`GateNeeded`]; the entry points then run the gate and retry
-/// once with `gated: true`. The daemon's tick drain and
+/// and returns [`GateNeeded`]; the CLI, REST/MCP and TUI entry points then run
+/// the gate and retry once with `gated: true`, and the daemon's tick drain
+/// re-queues the switch for its next drain to re-derive the exemption. The
+/// daemon's tick drain and
 /// `fallback::auto_switch_if_needed` are the cross-module callers: each takes
 /// the guard first and holds it across this fn's flock (the fallback so its
 /// decision and dispatch share one state hold), keeping the config guard
@@ -929,44 +933,132 @@ pub(crate) fn switch_profile_reconciled_for_gated(
 /// while the returned placement lives. An item the settle cannot place: ask
 /// on a terminal ([`ask_bare_item_choice`]), else refuse with a `clauth:`
 /// line. A save lands in `config` and the settle runs again; a save whose
-/// owner's store kept a later login lets the write go on over the item.
+/// owner's store kept a later login lets the write go on over the item. The
+/// placement names every profile a save created, and a `replace` lets the write
+/// go on over an item it could not read. `answer` is what the caller was told
+/// about an unsaved live login (only `clauth delete` has one).
 #[cfg(target_os = "macos")]
 pub(crate) fn bare_item_placement_for_cli(
     config: &mut AppConfig,
     writer: crate::claude::BareItemWriter,
     settle: crate::claude::BareItemSettle,
+    answer: UnsavedLoginAnswer,
 ) -> Result<crate::claude::BareItemPlacement> {
-    use crate::claude::{BareItemPlacement, BareItemSettle};
     use std::io::IsTerminal as _;
 
+    let mut typed = || {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        Ok(line)
+    };
+    // A test run from a shell has a terminal, and nobody at it.
+    let terminal = !cfg!(test) && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    bare_item_placement_answering(
+        config,
+        writer,
+        settle,
+        terminal.then_some(&mut typed),
+        answer,
+    )
+}
+
+/// One line typed at a prompt, empty at a closed stdin.
+#[cfg(target_os = "macos")]
+pub(crate) type PromptAnswers<'a> = &'a mut dyn FnMut() -> std::io::Result<String>;
+
+/// The placement a CLI write enters with: the settle's writer, except a
+/// reconcile's saved capture (`HeldCapture`), whose store write lands before
+/// its relink and nothing rolls it back — there the sink refuses in the
+/// relink's words, with no terminal advice, since none of its routes asks on
+/// a rerun.
+#[cfg(target_os = "macos")]
+fn cli_placement_sink(
+    placed: Option<[u8; 32]>,
+    writer: crate::claude::BareItemWriter,
+) -> crate::claude::BareItemPlacement {
+    let placement = crate::claude::BareItemPlacement::enter_for(
+        placed,
+        match writer {
+            crate::claude::BareItemWriter::HeldCapture => crate::claude::BareItemWriter::Relink,
+            other => other,
+        },
+    );
+    match writer {
+        crate::claude::BareItemWriter::HeldCapture => placement.without_terminal_advice(),
+        _ => placement,
+    }
+}
+
+/// [`bare_item_placement_for_cli`] with its terminal as `answers`: `None` where
+/// nobody can answer. `answer` is what the caller was told about an unsaved
+/// live login (only `clauth delete` has one): a discard that
+/// [`discard_answer_item_cover`] finds [`DiscardItemCover::Covered`] lets the
+/// write go on with no question, entering the placement a `replace` answer
+/// enters, until the item's own question is answered: the settle after a
+/// `save` that placed nothing asks again.
+#[cfg(target_os = "macos")]
+pub(crate) fn bare_item_placement_answering(
+    config: &mut AppConfig,
+    writer: crate::claude::BareItemWriter,
+    settle: crate::claude::BareItemSettle,
+    mut answers: Option<PromptAnswers<'_>>,
+    mut answer: UnsavedLoginAnswer,
+) -> Result<crate::claude::BareItemPlacement> {
+    use crate::claude::{BareItemPlacement, BareItemSettle};
+
     let mut settle = settle;
+    let mut created = Vec::new();
     loop {
         let unplaced = match settle {
             BareItemSettle::Settled(settled) => {
                 if let Some(notice) = &settled.notice {
                     crate::out::errln!("clauth: {notice}");
                 }
-                return Ok(BareItemPlacement::enter(settled.placed));
+                return Ok(cli_placement_sink(settled.placed, writer).having_created(created));
             }
-            BareItemSettle::NeedsChoice(unplaced) => unplaced,
+            BareItemSettle::NeedsChoice(unplaced) => {
+                if let DiscardItemCover::Covered(placed) = discard_answer_item_cover(
+                    answer,
+                    &unplaced,
+                    crate::claude::read_bare_keychain_item,
+                ) {
+                    return Ok(BareItemPlacement::enter_for(placed, writer).having_created(created));
+                }
+                unplaced
+            }
         };
-        if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        let Some(answers) = answers.as_deref_mut() else {
             crate::out::errln!("{}", bare_item_refusal_line(&unplaced.refusal(writer)));
             return Err(anyhow::Error::new(crate::FailureReported));
-        }
-        match ask_bare_item_choice(&unplaced, writer)? {
+        };
+        // The modified time a `replace` answers for, read BEFORE the question
+        // shows and only once somebody can answer it: the sink lets the
+        // answer's write go only while the item's modified time still equals
+        // it or the record proves it clauth's own, so a login written after
+        // the answer reads as changed and refuses instead of being replaced
+        // unseen. A no-terminal refusal reads nothing: it cannot answer.
+        let as_of = crate::keychain::unread_bare_item_modified_at();
+        match ask_bare_item_choice(&unplaced, writer, answers)? {
             BareItemChoice::Save => {
-                if let Some(placed) =
-                    save_bare_keychain_item(config, writer).map_err(report_failed_cli_settle)?
+                if let Some(placed) = save_bare_keychain_item(config, writer, &mut created)
+                    .map_err(report_failed_cli_settle)?
                 {
-                    return Ok(BareItemPlacement::enter(Some(placed)));
+                    return Ok(
+                        BareItemPlacement::enter_for(Some(placed), writer).having_created(created)
+                    );
                 }
+                // The item's own question was answered: the settle after a
+                // save that placed nothing asks again rather than let the
+                // earlier discard cover the login the user chose to save.
+                answer = UnsavedLoginAnswer::Unasked;
             }
             BareItemChoice::Replace => {
                 let placed = crate::claude::read_bare_keychain_item()
                     .as_ref()
                     .and_then(crate::claude::bare_item_replacement);
-                return Ok(BareItemPlacement::enter(placed));
+                return Ok(BareItemPlacement::enter_for(placed, writer)
+                    .replacing_unread_as_of(as_of)
+                    .having_created(created));
             }
             BareItemChoice::Cancel => {
                 crate::out::errln!("clauth: aborted, no changes made");
@@ -1022,48 +1114,99 @@ fn parse_bare_item_choice(line: &str) -> Option<BareItemChoice> {
     }
 }
 
-/// Ask on stderr what to do with the unplaced login, reading one line from
-/// stdin: a miss asks once more, a second miss or a closed stdin cancels.
+/// The lines a prompt shows for the unplaced login, and what it ends on. An
+/// unread login cannot be saved, so no `save` row stands for it.
+#[cfg(target_os = "macos")]
+pub(crate) fn bare_item_prompt(
+    unplaced: &crate::claude::BareItemUnplaced,
+    writer: crate::claude::BareItemWriter,
+) -> (Vec<String>, &'static str) {
+    let action = writer.action();
+    let mut lines = vec![format!("clauth: {}", unplaced.question())];
+    if unplaced.offers_save() {
+        lines.push(format!(
+            "  s  save     save it as an account (asks for a name if none matches), then {action}"
+        ));
+    }
+    lines.push(format!(
+        "  p  replace  {action} anyway; {}",
+        unplaced.replace_cost()
+    ));
+    lines.push("  c  cancel   leave everything as it is".to_string());
+    if let Some(tip) = unplaced.tip() {
+        lines.push(format!("  {tip}"));
+    }
+    let choose = if unplaced.offers_save() {
+        "choose [s/p/c]: "
+    } else {
+        "choose [p/c]: "
+    };
+    (lines, choose)
+}
+
+/// Ask on stderr what to do with the unplaced login, reading one line of
+/// `answers`: a miss asks once more, a second miss or a closed stdin cancels.
 #[cfg(target_os = "macos")]
 fn ask_bare_item_choice(
     unplaced: &crate::claude::BareItemUnplaced,
     writer: crate::claude::BareItemWriter,
+    answers: PromptAnswers<'_>,
 ) -> Result<BareItemChoice> {
-    let action = writer.action();
-    crate::out::errln!("clauth: {}", unplaced.question());
-    crate::out::errln!(
-        "  s  save     save it as an account (asks for a name if none matches), then {action}"
-    );
-    crate::out::errln!(
-        "  p  replace  {action} anyway; that account will need a browser login again"
-    );
-    crate::out::errln!("  c  cancel   leave everything as it is");
-    if let Some(tip) = unplaced.tip() {
-        crate::out::errln!("  {tip}");
+    let (lines, choose) = bare_item_prompt(unplaced, writer);
+    for line in lines {
+        crate::out::errln!("{line}");
     }
     for _ in 0..2 {
-        crate::out::err!("choose [s/p/c]: ");
-        let mut line = String::new();
-        if std::io::stdin().read_line(&mut line)? == 0 {
+        crate::out::err!("{choose}");
+        let line = answers()?;
+        if line.is_empty() {
             break;
         }
-        if let Some(choice) = parse_bare_item_choice(&line) {
+        let choice = parse_bare_item_choice(&line)
+            .filter(|choice| unplaced.offers_save() || *choice != BareItemChoice::Save);
+        if let Some(choice) = choice {
             return Ok(choice);
         }
     }
     Ok(BareItemChoice::Cancel)
 }
 
+/// Which writer settles a switch before it writes the bare item, `None` for a
+/// switch that writes no item. A switch onto the account already active writes
+/// one only when the live slot serves a login another account stores, or when
+/// it saves the live login into that account (`saves_live`), a login the caller
+/// holds. Every other switch settles as `switch_writer`, the target's mirror
+/// arm ([`crate::claude::switch_settle_writer`]): an install where its source
+/// is linkable, a sign-out where it holds no readable login, which adopts a
+/// pending first login. Over exit 36 the settle then goes on and leaves the
+/// item alone, exactly as the write's sink does, unless that adoption is
+/// pending.
+#[cfg(target_os = "macos")]
+fn switch_item_writer(
+    onto_active: bool,
+    saved_elsewhere: bool,
+    saves_live: bool,
+    switch_writer: crate::claude::BareItemWriter,
+) -> Option<crate::claude::BareItemWriter> {
+    use crate::claude::BareItemWriter;
+    match (onto_active && !saved_elsewhere, saves_live) {
+        (false, _) => Some(switch_writer),
+        (true, true) => Some(BareItemWriter::HeldCapture),
+        (true, false) => None,
+    }
+}
+
 /// The prompt's save: the bare item's unsaved login goes into the profile
 /// already cached with its account (the one the user names, when two are),
 /// else into a new profile named at a second prompt and created like
-/// `clauth capture`. A name that is neither of the two cancels. The key the
-/// writer may replace the item by when the owner's store kept a later login
-/// ([`crate::claude::save_bare_item_into`]).
+/// `clauth capture`, which lands in `created`. A name that is neither of the
+/// two cancels. The key the writer may replace the item by when the owner's
+/// store kept a later login ([`crate::claude::save_bare_item_into`]).
 #[cfg(target_os = "macos")]
 fn save_bare_keychain_item(
     config: &mut AppConfig,
     writer: crate::claude::BareItemWriter,
+    created: &mut Vec<ProfileName>,
 ) -> Result<Option<[u8; 32]>> {
     use crate::claude::BareItemSave;
 
@@ -1110,7 +1253,10 @@ fn save_bare_keychain_item(
             crate::out::err!("name for the new profile: ");
             let mut line = String::new();
             std::io::stdin().read_line(&mut line)?;
-            save_bare_item_as_profile_fresh(config, &line, login, account).map(|()| None)
+            created.push(save_bare_item_as_profile_fresh(
+                config, &line, login, account,
+            )?);
+            Ok(None)
         }
     }
 }
@@ -1119,7 +1265,8 @@ fn save_bare_keychain_item(
 /// name was typed: the caller's config predates its own prompts, and the
 /// save writes profiles.toml from the config it is given, which would revert
 /// a profile another clauth created or a switch the daemon made meanwhile.
-/// `config` becomes the config the save landed on.
+/// `config` becomes the config the save landed on. Returns the name the
+/// profile took.
 #[cfg_attr(
     not(target_os = "macos"),
     allow(
@@ -1132,11 +1279,11 @@ pub(crate) fn save_bare_item_as_profile_fresh(
     name: &str,
     login: ClaudeCredentials,
     account: Option<crate::profile::AccountId>,
-) -> Result<()> {
+) -> Result<ProfileName> {
     let mut fresh = crate::profile::load_config()?;
     save_bare_item_as_profile(&mut fresh, name, login, account)?;
     *config = fresh;
-    Ok(())
+    Ok(ProfileName::from(name.trim()))
 }
 
 /// The one of `owners` a line typed at the prompt's `which profile?` names,
@@ -1263,13 +1410,23 @@ pub(crate) fn switch_profile_cli(
     // would refresh the target's consumed predecessor and quarantine it,
     // while the settle saves the live successor into it first.
     #[cfg(target_os = "macos")]
-    let _placed = if outgoing.as_deref() == Some(canonical) {
-        None
-    } else {
-        let writer = crate::claude::BareItemWriter::Switch;
-        let settle =
-            crate::claude::settle_bare_keychain_item(writer).map_err(report_failed_cli_settle)?;
-        Some(bare_item_placement_for_cli(&mut config, writer, settle)?)
+    let _placed = match switch_item_writer(
+        outgoing.as_deref() == Some(canonical),
+        crate::claude::live_login_saved_elsewhere(canonical),
+        answered_login.is_some(),
+        crate::claude::switch_settle_writer(canonical),
+    ) {
+        None => None,
+        Some(writer) => {
+            let settle = crate::claude::settle_bare_keychain_item(writer)
+                .map_err(report_failed_cli_settle)?;
+            Some(bare_item_placement_for_cli(
+                &mut config,
+                writer,
+                settle,
+                UnsavedLoginAnswer::Unasked,
+            )?)
+        }
     };
 
     let config = Arc::new(RankedMutex::new(config));
@@ -1459,7 +1616,8 @@ impl SwitchError {
             Self::Failed(e) => e
                 .downcast_ref::<DeepRefusal>()
                 .map(|r| r.0.clone())
-                .or_else(|| crate::profile::ChainHeldElsewhere::find(e).map(ToString::to_string)),
+                .or_else(|| crate::profile::ChainHeldElsewhere::find(e).map(ToString::to_string))
+                .or_else(|| crate::claude::bare_item_unread_refusal_text(e)),
         }
     }
 }
@@ -1537,31 +1695,42 @@ pub(crate) fn switch_profile_noninteractive(
     // question here, so an item the settle cannot place refuses. The notice
     // rides the reply and the event log once its carry has landed.
     #[cfg(target_os = "macos")]
-    let (_placed, notice) = if previous.as_deref() == Some(target) {
-        (None, None)
-    } else {
-        let writer = crate::claude::BareItemWriter::Switch;
-        let settled = match crate::claude::settle_bare_keychain_item(writer)
-            .map_err(|e| SwitchError::Refused(format!("{e:#}")))?
-        {
-            crate::claude::BareItemSettle::Settled(settled) => settled,
-            crate::claude::BareItemSettle::NeedsChoice(unplaced) => {
-                return Err(SwitchError::Refused(format!(
-                    "{:#}",
-                    unplaced.refusal(writer)
-                )));
+    let (_placed, notice) = {
+        let onto_active = previous.as_deref() == Some(target);
+        let saves_live = onto_active
+            && on_divergence == Some(DivergenceChoice::Overwrite)
+            && live_diverged_and_unsaved(target)?;
+        match switch_item_writer(
+            onto_active,
+            crate::claude::live_login_saved_elsewhere(target),
+            saves_live,
+            crate::claude::switch_settle_writer(target),
+        ) {
+            None => (None, None),
+            Some(writer) => {
+                let settled = match crate::claude::settle_bare_keychain_item(writer)
+                    .map_err(|e| SwitchError::Refused(format!("{e:#}")))?
+                {
+                    crate::claude::BareItemSettle::Settled(settled) => settled,
+                    crate::claude::BareItemSettle::NeedsChoice(unplaced) => {
+                        return Err(SwitchError::Refused(format!(
+                            "{:#}",
+                            unplaced.refusal(writer)
+                        )));
+                    }
+                };
+                if let Some(notice) = &settled.notice {
+                    crate::logline::logline!(
+                        "{}: {notice}",
+                        crate::logline::role(crate::logline::stamped())
+                    );
+                }
+                (
+                    Some(cli_placement_sink(settled.placed, writer)),
+                    settled.notice.as_ref().map(ToString::to_string),
+                )
             }
-        };
-        if let Some(notice) = &settled.notice {
-            crate::logline::logline!(
-                "{}: {notice}",
-                crate::logline::role(crate::logline::stamped())
-            );
         }
-        (
-            Some(crate::claude::BareItemPlacement::enter(settled.placed)),
-            settled.notice.as_ref().map(ToString::to_string),
-        )
     };
     #[cfg(not(target_os = "macos"))]
     let notice = None;
@@ -1690,12 +1859,14 @@ pub(crate) fn switch_profile_noninteractive(
 /// written logs one line and leaves the covers live until the next apply that
 /// lands, but never keeps the account active. A diverged live file is cleared
 /// WITHOUT being snapshotted (`snapshot_active_credentials` skips it, keeping
-/// the stored identity), so a fresh `/login` is dropped: the TUI gates that on
-/// the divergence prompt, while the automatic wrap-off leg accepts the drop,
-/// unattended by design. A first login over an unclassifiable account is no
-/// such drop: the switch-off holds ([`switch_off_locked`]). Returns the
-/// account `profiles.toml` named active under its hold — the one the
-/// switch-off departed — or `None` when it named none (nothing switched off).
+/// the stored identity), so a fresh `/login` here is dropped. Every automatic
+/// wrap-off leg therefore asks [`crate::claude::live_diverged_and_unsaved`]
+/// before reaching this or [`switch_off_locked`]: the daemon drain and the
+/// startup one-shot skip the switch-off, the TUI drain raises the divergence
+/// prompt. A first login over an unclassifiable account is no such drop: the
+/// switch-off holds ([`switch_off_locked`]). Returns the account
+/// `profiles.toml` named active under its hold — the one the switch-off
+/// departed — or `None` when it named none (nothing switched off).
 pub(crate) fn switch_off(config: &ConfigHandle) -> Result<Option<ProfileName>> {
     #[expect(
         clippy::expect_used,
@@ -2739,6 +2910,229 @@ pub(crate) fn repoint_link_into_moved_dir(
     crate::claude::publish_credential_link(&link, &new_dir.join(rest))
 }
 
+/// What a delete or log out of the active account was told about a live
+/// `~/.claude` login no account stores. The operation's hold re-reads that
+/// login and removes it only when the answer covers it, so a caller that asked
+/// nothing cannot remove it either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnsavedLoginAnswer {
+    /// Nothing was asked: an unsaved live login refuses the operation.
+    Unasked,
+    /// The user chose to lose the live login the question read
+    /// ([`crate::claude::live_file_fingerprint`]): the answer covers that
+    /// login alone, so one landing while the question was open refuses.
+    Discard(Option<u64>),
+}
+
+/// Which operation would remove the unsaved live login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnsavedLoginOp {
+    Delete,
+    LogOut,
+}
+
+/// A delete or log out of the active account refused in its hold: the live
+/// login is one no account stores and the caller's answer does not cover it.
+/// Nothing was removed. Its `Display` is the question's head.
+#[derive(Debug)]
+pub(crate) struct UnsavedLiveLogin {
+    pub(crate) name: ProfileName,
+    pub(crate) op: UnsavedLoginOp,
+}
+
+impl std::fmt::Display for UnsavedLiveLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let verb = match self.op {
+            UnsavedLoginOp::Delete => "deleting",
+            UnsavedLoginOp::LogOut => "logging out",
+        };
+        write!(
+            f,
+            "~/.claude holds a login no clauth account has saved, and {verb} '{}' removes it",
+            self.name
+        )
+    }
+}
+
+impl std::error::Error for UnsavedLiveLogin {}
+
+/// Whether `answer` discarded the live login whose file has `fingerprint`: the
+/// answer named the very login the file still holds.
+fn discards(answer: UnsavedLoginAnswer, fingerprint: Option<u64>) -> bool {
+    answer == UnsavedLoginAnswer::Discard(fingerprint)
+}
+
+/// Whether the hold may remove the live file: `unsaved` is its read of
+/// [`crate::claude::live_login_would_be_lost`], `live` its read of the live
+/// file's fingerprint. A read error propagates, so the operation fails closed: it
+/// destroys the file, and a login the read could not classify is no login it
+/// may assume saved.
+fn live_login_may_go(
+    unsaved: Result<bool>,
+    live: Option<u64>,
+    answer: UnsavedLoginAnswer,
+) -> Result<bool> {
+    Ok(!unsaved? || discards(answer, live))
+}
+
+/// Refuse, inside the caller's state-flock hold and before its first write, a
+/// delete or log out of the active account `name` whose live login no account
+/// stores, unless `answer` covers that very login.
+fn refuse_unsaved_live_login(
+    name: &ProfileName,
+    op: UnsavedLoginOp,
+    answer: UnsavedLoginAnswer,
+) -> Result<()> {
+    let unsaved = crate::claude::live_login_would_be_lost(name);
+    if live_login_may_go(unsaved, crate::claude::live_file_fingerprint(), answer)? {
+        return Ok(());
+    }
+    bail!(UnsavedLiveLogin {
+        name: name.clone(),
+        op,
+    })
+}
+
+/// What a discard answer covers of a settle's bare item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DiscardItemCover {
+    /// The answer covers nothing here: the item's own question or refusal
+    /// still comes.
+    Uncovered,
+    /// The answer covers the item: the caller's write enters the placement a
+    /// `replace` answer enters, under the placement key the item earns and
+    /// without its unread permit, so an item that turns unreadable before the
+    /// write goes only where clauth's own record or the sink's quarantine would
+    /// let any write go. `None` when the login earns no key
+    /// ([`crate::claude::bare_item_replacement`] answers `None`): the write
+    /// still goes on, and the writer guard judges it.
+    Covered(Option<[u8; 32]>),
+}
+
+/// What `answer`'s discard of the unsaved live login covers of the settle's
+/// readable item: [`DiscardItemCover::Covered`] when the answer named the very
+/// login the live file still holds (its fingerprint equals the answered one),
+/// and the item holds that same login (its non-empty refresh token equals the
+/// live file's). An item the settle could not read
+/// ([`crate::claude::BareItemUnplaced::Unread`]) is never covered: nothing
+/// proves what it holds. `read` reads the item only after those cheap checks
+/// hold, on the calling thread (a `security` call on macOS).
+pub(crate) fn discard_answer_item_cover(
+    answer: UnsavedLoginAnswer,
+    unplaced: &crate::claude::BareItemUnplaced,
+    read: impl FnOnce() -> Option<serde_json::Value>,
+) -> DiscardItemCover {
+    let UnsavedLoginAnswer::Discard(_) = answer else {
+        return DiscardItemCover::Uncovered;
+    };
+    if matches!(unplaced, crate::claude::BareItemUnplaced::Unread) {
+        return DiscardItemCover::Uncovered;
+    }
+    let live = crate::claude::read_live_login_file();
+    if !discards(answer, live.fingerprint) {
+        return DiscardItemCover::Uncovered;
+    }
+    let Some(live_refresh) = live
+        .creds
+        .as_ref()
+        .and_then(crate::profile::ClaudeCredentials::refresh_token)
+    else {
+        return DiscardItemCover::Uncovered;
+    };
+    let Some(item) = read() else {
+        return DiscardItemCover::Uncovered;
+    };
+    if crate::claude::login_refresh_token(&item) != Some(live_refresh) {
+        return DiscardItemCover::Uncovered;
+    }
+    DiscardItemCover::Covered(crate::claude::bare_item_replacement(&item))
+}
+
+/// The cached `/profile` address, only while it still belongs to the account's
+/// login: the account holds an OAuth login, the address was read for the
+/// account its identity anchor names (a login install rewrites or removes the
+/// anchor), and no copy-back has replaced the login since the last `/profile`
+/// attempt (a copy-back keeps the anchor and removes the durable stamp until
+/// the next read re-anchors). A plan carried over from an earlier login, here
+/// or in another process, names no one. Control-escaped for any surface.
+pub(crate) fn login_email(p: &Profile, plan: Option<&PlanInfo>) -> Option<String> {
+    use crate::profile_cache::{
+        ACCOUNT_ID_CACHE_FILE, PROFILE_FETCHED_CACHE_FILE, load_profile_cache,
+    };
+    p.credentials.as_ref()?.claude_ai_oauth.as_ref()?;
+    let email = plan?.email.as_ref()?;
+    load_profile_cache::<u64>(&p.name, PROFILE_FETCHED_CACHE_FILE)?;
+    let anchor = load_profile_cache::<AccountId>(&p.name, ACCOUNT_ID_CACHE_FILE)?;
+    (email.account == anchor).then(|| crate::format::escape_control(&email.address))
+}
+
+/// The address `/profile` answers for `live`'s own access token, control-escaped:
+/// fresh proof of whose login it is. `None` on no token, a failed or refused
+/// call, or a body naming no address.
+pub(crate) fn live_login_email(live: Option<&ClaudeCredentials>) -> Option<String> {
+    let token = live?.access_token().filter(|t| !t.is_empty())?;
+    let profile = crate::usage::probe_login_profile(token).ok()?;
+    profile
+        .plan
+        .email
+        .map(|email| crate::format::escape_control(&email.address))
+}
+
+/// `name`'s [`login_email`] as disk holds the account and its cached plan.
+pub(crate) fn cached_account_email(name: &ProfileName) -> Option<String> {
+    let plan = crate::profile_cache::load_profile_cache::<crate::usage::UsageInfo>(
+        name,
+        crate::profile_cache::USAGE_CACHE_FILE,
+    )
+    .and_then(|usage| usage.plan);
+    login_email(&crate::profile::load_profile(name).ok()?, plan.as_ref())
+}
+
+/// The address an unlearnable email renders as.
+pub(crate) const UNKNOWN_EMAIL: &str = "unknown";
+
+/// An unsaved-login question's two rows, `  live login  <live>` then
+/// `  '<name>'  <account>`, each label padded to the wider one plus two spaces.
+pub(crate) fn unsaved_login_rows(name: &ProfileName, live: &str, account: &str) -> [String; 2] {
+    const LIVE: &str = "live login";
+    let quoted = format!("'{name}'");
+    let width = crate::format::col_width(LIVE, std::iter::once(quoted.as_str())) + 2;
+    [(LIVE, live), (quoted.as_str(), account)]
+        .map(|(label, email)| format!("  {}{email}", crate::format::pad_cells(label, width, false)))
+}
+
+/// The two accounts an unsaved-login question names, each `None` where
+/// unlearnable: the live login's address ([`live_login_email`]) and the
+/// account's ([`cached_account_email`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct UnsavedLoginEmails {
+    pub(crate) live: Option<String>,
+    pub(crate) account: Option<String>,
+}
+
+impl UnsavedLoginEmails {
+    /// Both addresses for `name` with `live` as the live login.
+    pub(crate) fn read(name: &ProfileName, live: Option<&ClaudeCredentials>) -> Self {
+        Self {
+            live: live_login_email(live),
+            account: cached_account_email(name),
+        }
+    }
+
+    pub(crate) fn live_or_unknown(&self) -> &str {
+        self.live.as_deref().unwrap_or(UNKNOWN_EMAIL)
+    }
+
+    pub(crate) fn account_or_unknown(&self) -> &str {
+        self.account.as_deref().unwrap_or(UNKNOWN_EMAIL)
+    }
+
+    /// The question's two rows ([`unsaved_login_rows`]).
+    pub(crate) fn rows(&self, name: &ProfileName) -> [String; 2] {
+        unsaved_login_rows(name, self.live_or_unknown(), self.account_or_unknown())
+    }
+}
+
 /// The CLI's delete: its live-session, supervisor and unrescued-files refusals
 /// offer `--force`.
 pub(crate) fn delete_profile(
@@ -2746,23 +3140,26 @@ pub(crate) fn delete_profile(
     name: &ProfileName,
     force: bool,
     rotation: &RotationGuard,
+    answer: UnsavedLoginAnswer,
 ) -> Result<()> {
-    delete_profile_offering(config, name, force, true, rotation)
+    delete_profile_offering(config, name, force, true, rotation, answer)
 }
 
 /// `rotation` is [`rotation_guard_for_mutation`]'s guard for `name`, and
 /// `force` does not waive it: `force` waives the live-session gate, while an
 /// in-flight rotation is a different hazard that no confirmation makes safe.
 /// `offers_force` is false for a caller with no `--force` flag (the TUI), so no
-/// refusal names the flag.
+/// refusal names the flag. `answer` is what the caller asked about a live login
+/// no account stores, which deleting the active account would remove.
 pub(crate) fn delete_profile_offering(
     config: &mut AppConfig,
     name: &ProfileName,
     force: bool,
     offers_force: bool,
     rotation: &RotationGuard,
+    answer: UnsavedLoginAnswer,
 ) -> Result<()> {
-    delete_profile_taking_config(move || config, name, force, offers_force, rotation)
+    delete_profile_taking_config(move || config, name, force, offers_force, rotation, answer)
 }
 
 /// [`delete_profile_offering`] for a caller that shares its config with other
@@ -2782,6 +3179,7 @@ pub(crate) fn delete_profile_taking_config<C: std::ops::DerefMut<Target = AppCon
     force: bool,
     offers_force: bool,
     _rotation: &RotationGuard,
+    answer: UnsavedLoginAnswer,
 ) -> Result<()> {
     refuse_delete_of_proxy_claim(name)?;
     // The gateway reads the last-token guard needs happen outside the flock.
@@ -2794,6 +3192,7 @@ pub(crate) fn delete_profile_taking_config<C: std::ops::DerefMut<Target = AppCon
         _rotation,
         token.as_ref(),
         ProxyAccountAtRemoval::Refused,
+        answer,
     )
 }
 
@@ -2966,13 +3365,16 @@ fn active_env_keys(config: &AppConfig, name: &ProfileName) -> Vec<String> {
 ///
 /// The local removal is [`delete_profile`]'s: the whole profile dir goes, its
 /// usage and wallet series included, and the account's token and cost counts
-/// stay in the global token ledger, as after any delete.
+/// stay in the global token ledger, as after any delete. `answer` is
+/// [`delete_profile_offering`]'s: a live login no account stores refuses
+/// before the proxy deletes anything, and again in the removal's hold.
 pub(crate) fn delete_proxy_profile(
     config: &mut AppConfig,
     name: &ProfileName,
     force: bool,
     rotation: &RotationGuard,
     record: &crate::profile::ProxyAccount,
+    answer: UnsavedLoginAnswer,
 ) -> Result<()> {
     let token = crate::gateway_tokens::plan_profile_delete(name.as_str())?;
     with_state_lock(|held| {
@@ -2981,6 +3383,7 @@ pub(crate) fn delete_proxy_profile(
         }
         crate::gateway_tokens::refuse_profile_delete(token.as_ref(), name.as_str(), held)?;
         if config.is_active(name) {
+            refuse_unsaved_live_login(name, UnsavedLoginOp::Delete, answer)?;
             let blank = Profile::new(name.to_string(), None, None);
             let env_keys = active_env_keys(config, name);
             crate::claude::refuse_live_apply_build(&blank, &env_keys)?;
@@ -2997,6 +3400,7 @@ pub(crate) fn delete_proxy_profile(
         rotation,
         token.as_ref(),
         ProxyAccountAtRemoval::DeletedOnProxy,
+        answer,
     )
     .map_err(|e| {
         crate::usage_error(format!(
@@ -3065,6 +3469,10 @@ enum ProxyAccountAtRemoval {
     DeletedOnProxy,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one input per decision both delete callers hand the removal hold"
+)]
 fn delete_profile_inner<C: std::ops::DerefMut<Target = AppConfig>>(
     config: impl FnOnce() -> C,
     name: &ProfileName,
@@ -3073,6 +3481,7 @@ fn delete_profile_inner<C: std::ops::DerefMut<Target = AppConfig>>(
     _rotation: &RotationGuard,
     token: Option<&crate::gateway_tokens::ProfileTokenPlan>,
     proxy_account: ProxyAccountAtRemoval,
+    answer: UnsavedLoginAnswer,
 ) -> Result<()> {
     #[cfg(test)]
     crate::gateway_tokens::run_pre_hold_hook(name.as_str());
@@ -3123,9 +3532,10 @@ fn delete_profile_inner<C: std::ops::DerefMut<Target = AppConfig>>(
             // An active API profile's base_url + api_key (and model-tier keys)
             // live in ~/.claude/settings.json, not the credentials link. Capture
             // its custom env keys before removal so the unwire can strip those
-            // too. The apply's own refusals are decided before the link goes:
-            // a refused delete leaves it wired.
+            // too. The apply's own refusals and an unsaved live login's are
+            // decided before the link goes: a refused delete leaves it wired.
             let env_keys = active_env_keys(&config, name);
+            refuse_unsaved_live_login(name, UnsavedLoginOp::Delete, answer)?;
             let blank = Profile::new(name.to_string(), None, None);
             crate::claude::refuse_live_apply_build(&blank, &env_keys)?;
             clear_claude_credentials()?;
@@ -3415,7 +3825,7 @@ pub(crate) fn codex_detach_postscript(
         .slots
         .iter()
         .map(|detached| {
-            let slot = crate::tui::escape_control(&detached.slot.display().to_string());
+            let slot = crate::format::escape_control(&detached.slot.display().to_string());
             let notice = match (detached.under_operator_home, operator_detached) {
                 (true, _) => CodexDetachNotice::LoggedOut,
                 (false, true) => CodexDetachNotice::LoggedOutToo,
@@ -3432,7 +3842,7 @@ pub(crate) fn codex_detach_postscript(
                 CodexDetachNotice::Unaffected => format!(
                     "{slot} followed that profile's chain and is detached now; your own codex \
                      reads {} and is unaffected",
-                    crate::tui::escape_control(&detach.operator_home.display().to_string())
+                    crate::format::escape_control(&detach.operator_home.display().to_string())
                 ),
             };
             (notice, body)
@@ -4187,7 +4597,12 @@ pub(crate) fn create_blank_profile(
         let profile_name = profile.name.clone();
         let footprint = CreateFootprint::read(&profile_name)?;
         if let Err(e) = save_new_profile(&profile) {
-            return Err(undo_unregistered_create(&footprint, false, e));
+            return Err(undo_unregistered_create(
+                &footprint,
+                &profile_name,
+                false,
+                e,
+            ));
         }
         // Register the new name on the fresh roster, not the caller's: the
         // create may run against a long-held config, and a whole-state write of
@@ -4196,7 +4611,12 @@ pub(crate) fn create_blank_profile(
             state.profiles.push(profile_name.clone());
         }
         if let Err(e) = save_app_state(&state) {
-            return Err(undo_unregistered_create(&footprint, false, e));
+            return Err(undo_unregistered_create(
+                &footprint,
+                &profile_name,
+                false,
+                e,
+            ));
         }
         config.add(profile);
         config.state = state.into_inner();
@@ -4204,8 +4624,8 @@ pub(crate) fn create_blank_profile(
     })
 }
 
-/// What a create found under `profiles/<name>/` before its first write into
-/// it: only what the create itself made is its undo's to remove, and a file it
+/// What a create found before its first write into `profiles/<name>/`: only
+/// what the create itself made is its undo's to remove, and a file it
 /// overwrote is its undo's to put back. A path that cannot be stat'ed reads as
 /// present, bar one under a file. A leftover `credentials.json` refuses the create before it writes
 /// anything: no account owns that login, and a successful create would delete
@@ -4216,6 +4636,19 @@ struct CreateFootprint {
     /// Each file [`save_new_profile`] writes, with what it held before the
     /// create.
     files: Vec<(&'static str, FileBefore)>,
+    /// Whether the live `.credentials.json` path was absent before the
+    /// create's first write: only a link this create itself published is its
+    /// undo's to remove, and a path that predates it keeps the detach. A path
+    /// that cannot be resolved reads as present, so the undo keeps the detach
+    /// there too.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(
+            dead_code,
+            reason = "only the macOS undo's link removal reads it; the non-macOS undo always detaches"
+        )
+    )]
+    live_was_absent: bool,
 }
 
 /// One file of a [`CreateFootprint`] as the create found it.
@@ -4261,6 +4694,8 @@ impl CreateFootprint {
             dir_was_absent: absent(&dir),
             dir,
             files,
+            live_was_absent: crate::claude::claude_credentials_path()
+                .is_ok_and(|path| path.symlink_metadata().is_err_and(|e| no_such_path(&e))),
         })
     }
 
@@ -4353,7 +4788,7 @@ enum UndoLeft {
         error: String,
     },
     /// The live link still resolves into the dir, so the dir was kept on
-    /// purpose: the detach's error chain.
+    /// purpose: the failed take-back's error chain.
     Detach(String),
 }
 
@@ -4411,16 +4846,19 @@ impl std::error::Error for CreateUndoIncomplete {}
 
 /// Take back what a create made before a failed write (its profile save or
 /// its `profiles.toml` write), so no half-created account is left: the live
-/// link a first-account create published goes back to a regular file of the
-/// same bytes (the login it serves stays readable once its store is gone),
-/// then [`CreateFootprint::remove`]. A detach that fails keeps the dir, since
-/// the live link still resolves into it.
+/// link a first-account create published is removed outright when the live
+/// path was absent before the create and the macOS Keychain item already
+/// holds the login the link serves, and detached into a regular file of the
+/// same bytes otherwise (the login it serves stays readable once its store is
+/// gone), then [`CreateFootprint::remove`]. A take-back that fails keeps the
+/// dir, since the live link still resolves into it.
 fn undo_unregistered_create(
     footprint: &CreateFootprint,
+    name: &ProfileName,
     linked: bool,
     cause: anyhow::Error,
 ) -> anyhow::Error {
-    let left = if linked && let Err(e) = crate::claude::detach_credentials_link() {
+    let left = if linked && let Err(e) = take_back_live_link(footprint, name) {
         vec![UndoLeft::Detach(format!("{e:#}"))]
     } else {
         match footprint.remove() {
@@ -4429,6 +4867,27 @@ fn undo_unregistered_create(
         }
     };
     anyhow::Error::new(CreateUndoIncomplete { cause, left })
+}
+
+/// Take the live link a first-account create published back out of the live
+/// slot. On macOS, when the live path was absent before the create, the path
+/// is still the create's link, and the bare Keychain item holds the login the
+/// link's source holds, the link is removed outright: the item is what Claude
+/// Code reads, so a detached regular file of the same bytes would only read
+/// as a foreign live login after its next refresh and refuse every capture.
+/// Every other case — a live file that predates the create, a Keychain-disabled
+/// run, an item read that failed, an item holding no login or another login,
+/// an unreadable or unparseable store, a non-macOS run — keeps the detach.
+fn take_back_live_link(footprint: &CreateFootprint, name: &ProfileName) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if let Ok(source) = crate::claude::install_source_path(name)
+        && crate::claude::undo_may_remove_live_link(footprint.live_was_absent, &source)
+    {
+        return crate::claude::remove_credentials_link();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (footprint, name);
+    crate::claude::detach_credentials_link()
 }
 
 /// Test seam: how many of the next create undo steps fail with a real io
@@ -4524,7 +4983,12 @@ pub(crate) fn create_proxy_profile(
                 save_app_state(&state)
             });
         if let Err(e) = saved {
-            return Err(undo_unregistered_create(&footprint, false, e));
+            return Err(undo_unregistered_create(
+                &footprint,
+                &profile.name,
+                false,
+                e,
+            ));
         }
         profile.proxy = Some(proxy);
         config.add(profile);
@@ -4692,7 +5156,7 @@ pub(crate) fn duplicate_profile(
         );
         forget_disk_plan(&new_name, plan);
         if let Err(e) = save_new_profile(&profile) {
-            return Err(undo_unregistered_create(&footprint, false, e));
+            return Err(undo_unregistered_create(&footprint, &new_name, false, e));
         }
         note_forget_plan(&new_name, plan);
         // Same fresh-roster registration as `create_blank_profile`: the
@@ -4702,7 +5166,7 @@ pub(crate) fn duplicate_profile(
             state.profiles.push(new_name.clone());
         }
         if let Err(e) = save_app_state(&state) {
-            return Err(undo_unregistered_create(&footprint, false, e));
+            return Err(undo_unregistered_create(&footprint, &new_name, false, e));
         }
         config.add(profile);
         config.state = state.into_inner();
@@ -5003,18 +5467,31 @@ pub(crate) struct CaptureSnapshot {
 
 /// The login Claude Code uses now, as a snapshot. On macOS CC reads the
 /// Keychain first, so a login there that no store saved is the one to
-/// capture; otherwise the credentials file's. A `security` read on macOS, so
-/// a TUI caller runs it on a worker. Only a capture of "the login in use"
-/// reads it: a divergence resolves the diverged file
-/// ([`capture_live_file_snapshot`]).
+/// capture; otherwise the credentials file's. A failed item read refuses what
+/// [`capture_needs_item_read`] names.
+/// A `security` read on macOS, so a TUI caller runs it on a worker. Only a
+/// capture of "the login in use" reads it: a divergence resolves the diverged
+/// file ([`capture_live_file_snapshot`]).
 pub(crate) fn capture_snapshot() -> Result<CaptureSnapshot> {
     #[cfg(target_os = "macos")]
-    if crate::keychain::enabled()
-        && let Some(login) = crate::claude::read_bare_keychain_item()
-            .as_ref()
-            .and_then(crate::claude::unsaved_bare_item_login)
-    {
-        return snapshot_of_login(Some(login));
+    if crate::keychain::enabled() {
+        match crate::claude::try_read_bare_keychain_item() {
+            Ok(item) => {
+                if let Some(login) = item
+                    .as_ref()
+                    .and_then(crate::claude::unsaved_bare_item_login)
+                {
+                    return snapshot_of_login(Some(login));
+                }
+            }
+            Err(read_err) => {
+                let snapshot = capture_live_file_snapshot()?;
+                if capture_needs_item_read(&snapshot) {
+                    return Err(crate::claude::unread_item_capture_refusal(read_err));
+                }
+                return Ok(snapshot);
+            }
+        }
     }
     capture_live_file_snapshot()
 }
@@ -5105,20 +5582,35 @@ pub(crate) fn capture_snapshot_from_outcome(
 /// profile could authenticate with. Both capture surfaces refuse it rather than
 /// persisting a credential-less profile behind a success message.
 pub(crate) fn snapshot_is_empty(snapshot: &CaptureSnapshot) -> bool {
-    let has_oauth = snapshot
+    !snapshot_holds_login(snapshot) && snapshot.base_url.is_none() && snapshot.api_key.is_none()
+}
+
+/// Whether a capture of `snapshot` stops at a failed item read. A login stops
+/// it, since its install can replace an item it never read, and so does an
+/// empty snapshot, since the unread item may hold the login and
+/// "nothing is live" would be a guess. Only an endpoint or api key with no
+/// login still captures.
+pub(crate) fn capture_needs_item_read(snapshot: &CaptureSnapshot) -> bool {
+    snapshot_holds_login(snapshot) || snapshot_is_empty(snapshot)
+}
+
+/// Whether the snapshot carries an OAuth login.
+fn snapshot_holds_login(snapshot: &CaptureSnapshot) -> bool {
+    snapshot
         .credentials
         .as_ref()
-        .is_some_and(|c| c.claude_ai_oauth.is_some());
-    !has_oauth && snapshot.base_url.is_none() && snapshot.api_key.is_none()
+        .is_some_and(|c| c.claude_ai_oauth.is_some())
 }
 
 /// `clauth capture <name>`: save the login Claude Code is using now as a new
-/// profile. That is the way out when the live credentials file holds a login no
-/// profile owns (#72) — every other create path refuses over it. A login whose
-/// account id matches a profile ([`CaptureOwner::LooksLike`]) is refused under
-/// a new name unless `as_new`, and saved into that profile when `name` is that
-/// profile's. Returns whether the profile is the active account afterwards:
-/// the first one auto-activates, any later one needs an explicit switch.
+/// profile. That is the way out when the live credentials file or the macOS
+/// Keychain holds a login no profile owns (#72, #158): a first account's create
+/// that links another login refuses over it, unless the user chose to replace
+/// it. A login whose account id matches a profile
+/// ([`CaptureOwner::LooksLike`]) is refused under a new name unless `as_new`,
+/// and saved into that profile when `name` is that profile's. Returns whether
+/// the profile is the active account afterwards: the first one auto-activates,
+/// any later one needs an explicit switch.
 pub(crate) fn capture_current_login(
     config: &mut AppConfig,
     name: &str,
@@ -5126,6 +5618,17 @@ pub(crate) fn capture_current_login(
 ) -> Result<bool> {
     let name = name.trim();
     if let Some(existing) = config.canonical_name(name) {
+        // A capture settles nothing (the snapshot's own read guards it), so
+        // the placement names the writer for the install's sink refusal.
+        // This overwrite's store write lands before its relink runs and
+        // nothing rolls it back, so a failed item read at the relink
+        // refuses in the relink's words, never "nothing was captured", with
+        // no terminal advice: a rerun of `clauth capture` never asks.
+        let _placement = crate::claude::BareItemPlacement::enter_for(
+            None,
+            crate::claude::BareItemWriter::Relink,
+        )
+        .without_terminal_advice();
         return save_into_id_matched_owner(config, existing, as_new);
     }
     let name = validate_capture_name(config, name)?;
@@ -5149,6 +5652,12 @@ pub(crate) fn capture_current_login(
         }
         CaptureOwner::LooksLike(_) | CaptureOwner::Unowned => {}
     }
+    // A capture settles nothing (the snapshot's own read guards it), so the
+    // placement names the writer for the install's sink refusal: a capture
+    // whose item read fails at the write refuses as a capture, and the
+    // create rolls the store back, so nothing was captured.
+    let _placement =
+        crate::claude::BareItemPlacement::enter_for(None, crate::claude::BareItemWriter::Capture);
     capture_into_profile(config, name.to_string(), Default::default(), None, snapshot)?;
     // `capture_into_profile` adopted the fresh saved state into `config.state`
     // on success; decide the activation verdict off THAT, not the pre-capture
@@ -5379,7 +5888,7 @@ pub(crate) fn capture_into_profile(
         crate::oauth::retire_unreadable_spent_record(&name);
         profile.set_credentials(credentials, held);
         if let Err(e) = save_new_profile(&profile) {
-            return Err(undo_unregistered_create(&footprint, false, e));
+            return Err(undo_unregistered_create(&footprint, &name, false, e));
         }
         note_forget_plan(&name, plan);
 
@@ -5408,6 +5917,7 @@ pub(crate) fn capture_into_profile(
         if let Err(e) = saved {
             return Err(undo_unregistered_create(
                 &footprint,
+                &name,
                 activation.is_some(),
                 e,
             ));
@@ -5446,7 +5956,7 @@ fn activate_first_account(
     let stale_env_keys = outgoing_env_keys_with_disk(config, state);
     if let Err(refusal) = crate::claude::refuse_live_apply_build(profile, &stale_env_keys) {
         if let Err(save_err) = save_app_state(&*state) {
-            return Err(undo_unregistered_create(footprint, false, save_err));
+            return Err(undo_unregistered_create(footprint, name, false, save_err));
         }
         return Err(refusal);
     }
@@ -5539,7 +6049,7 @@ pub(crate) fn create_profile_from_login(
         crate::oauth::retire_unreadable_spent_record(&name);
         profile.set_credentials(Some(credentials), held);
         if let Err(e) = save_new_profile(&profile) {
-            return Err(undo_unregistered_create(&footprint, false, e));
+            return Err(undo_unregistered_create(&footprint, &name, false, e));
         }
         note_forget_plan(&name, plan);
 
@@ -5560,6 +6070,7 @@ pub(crate) fn create_profile_from_login(
         if let Err(e) = saved {
             return Err(undo_unregistered_create(
                 &footprint,
+                &name,
                 activation.is_some(),
                 e,
             ));
@@ -5570,39 +6081,154 @@ pub(crate) fn create_profile_from_login(
     Ok(())
 }
 
-/// The zero-account create arm's `link_profile_credentials` refusal (#72): the
-/// live credentials file holds a login clauth never saved, and the resolve step
-/// the guard's own message points at is unreachable with no active profile. Roll
-/// back what the half-created profile wrote ([`CreateFootprint::remove`]:
-/// memory never gained it) and name the two actions that CAN save the login.
-/// The guard's refusal rides along as the error's cause rather than being
-/// masked.
+/// The zero-account create arm's `link_profile_credentials` failure. Rolls back
+/// what the half-created profile wrote ([`CreateFootprint::remove`]: memory
+/// never gained it), then says why. A guard's refusal means the live
+/// credentials file or the macOS Keychain item holds a login clauth never saved
+/// (#72), and the resolve step the file guard's own message points at is
+/// unreachable with no active profile, so the error names the two actions that
+/// CAN save the login. A file guard refusing a login the Keychain item also
+/// holds is the exception: both actions save the item's login first, so each
+/// meets this refusal again, and the error names the file instead, which stays
+/// where it is. A failure no guard raised blames no store and keeps its cause;
+/// a guard's refusal is a [`FirstAccountRefusal`].
 fn rollback_first_account_create(
     name: &ProfileName,
     footprint: &CreateFootprint,
     link_err: anyhow::Error,
 ) -> anyhow::Error {
+    // The file guard's message ends in the divergence-TUI pointer this site
+    // must not pass on (no active profile, so no divergence modal to resolve).
+    // That tail is the file guard's alone, so it also tells the refusal from a
+    // failure no guard raised.
+    let file_guard_refusal =
+        crate::format::without_resolve_pointer(&link_err.to_string()).map(str::to_string);
+    // Before the remove below deletes the store it compares.
+    let item_holds_login = file_guard_refusal.is_some() && item_holds_created_login(name);
     let rollback_note = match footprint.remove() {
         Ok(()) => String::new(),
         Err(left) => undo_left_clauses(&left),
     };
-    let outer = format!(
-        "profile '{name}' not created, the attempt was rolled back: the live \
-         ~/.claude/.credentials.json holds a login no profile owns. Save it first with \
-         'clauth capture {name}', or with the '+ capture current login' row on the \
-         '+ new' form{rollback_note}"
-    );
-    // The CLI error printer (`exit_code`) shows the whole anyhow chain in
-    // Debug, and the guard's message ends in the divergence-TUI pointer this
-    // site must not pass on (no active profile, so no divergence modal to
-    // resolve). Chain the guard's own message with that tail stripped: the
-    // refusal is unmasked, and the two real actions replace the pointer in the
-    // outer message. A link failure that is NOT the guard (a publish error)
-    // keeps its original chain untouched.
-    match crate::format::without_resolve_pointer(&link_err.to_string()) {
-        Some(trimmed) => anyhow::anyhow!(trimmed.to_string()).context(outer),
-        None => link_err.context(outer),
+    // The whole refusal: the guard's own text only repeats it for this site.
+    if crate::claude::is_bare_item_changed_refusal(&link_err) {
+        return anyhow::Error::new(FirstAccountRefusal::new(
+            name,
+            FirstAccountGuard::KeychainItem,
+            rollback_note,
+        ));
     }
+    // The CLI error printer (`exit_code`) shows the whole anyhow chain in
+    // Debug, so the refusal is chained with the pointer stripped: it stays
+    // unmasked, and the outer message replaces the pointer with what the user
+    // can do.
+    let Some(refusal) = file_guard_refusal else {
+        return link_err.context(format!(
+            "profile '{name}' not created, the attempt was rolled back{rollback_note}"
+        ));
+    };
+    let guard = if item_holds_login {
+        FirstAccountGuard::LiveFileBesideItem
+    } else {
+        FirstAccountGuard::LiveFile
+    };
+    anyhow::anyhow!(refusal).context(FirstAccountRefusal::new(name, guard, rollback_note))
+}
+
+/// What refused a first account's live link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FirstAccountGuard {
+    /// The macOS Keychain item holds a login no store saved.
+    KeychainItem,
+    /// The live credentials file holds a login no store saved.
+    LiveFile,
+    /// The live credentials file differs from the login the Keychain item
+    /// holds, which the create saved.
+    LiveFileBesideItem,
+}
+
+/// A first account's create a guard refused, rolled back as far as
+/// `rollback_note` says. `Display` is the whole sentence the CLI prints; a
+/// toast holds three rows, so a TUI surface shows [`Self::short_text`] instead.
+#[derive(Debug)]
+pub(crate) struct FirstAccountRefusal {
+    name: ProfileName,
+    guard: FirstAccountGuard,
+    rollback_note: String,
+}
+
+impl FirstAccountRefusal {
+    pub(crate) fn new(name: &ProfileName, guard: FirstAccountGuard, rollback_note: String) -> Self {
+        Self {
+            name: name.clone(),
+            guard,
+            rollback_note,
+        }
+    }
+
+    /// The way out alone, then what the rollback left, if anything.
+    pub(crate) fn short_text(&self) -> String {
+        let way_out = match self.guard {
+            FirstAccountGuard::KeychainItem => {
+                "save the macOS Keychain's login first: use the '+ capture current login' row"
+            }
+            FirstAccountGuard::LiveFile => {
+                "save the live login first: use the '+ capture current login' row"
+            }
+            FirstAccountGuard::LiveFileBesideItem => {
+                "move ~/.claude/.credentials.json away, then try again: it differs from the \
+                 macOS Keychain's login"
+            }
+        };
+        format!("{way_out}{}", self.rollback_note)
+    }
+}
+
+impl std::fmt::Display for FirstAccountRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            name,
+            guard,
+            rollback_note,
+        } = self;
+        match guard {
+            FirstAccountGuard::KeychainItem => write!(
+                f,
+                "profile '{name}' not created, the attempt was rolled back: the macOS Keychain \
+                 holds a login no profile owns. Save it first with 'clauth capture <name>' under \
+                 another name, or with the '+ capture current login' row on the '+ new' \
+                 form{rollback_note}"
+            ),
+            FirstAccountGuard::LiveFile => write!(
+                f,
+                "profile '{name}' not created, the attempt was rolled back: the live \
+                 ~/.claude/.credentials.json holds a login no profile owns. Save it first with \
+                 'clauth capture {name}', or with the '+ capture current login' row on the \
+                 '+ new' form{rollback_note}"
+            ),
+            FirstAccountGuard::LiveFileBesideItem => write!(
+                f,
+                "profile '{name}' not created, the attempt was rolled back: the live \
+                 ~/.claude/.credentials.json holds a different login from the macOS Keychain, \
+                 and Claude Code reads the Keychain first. Move that file out of ~/.claude, then \
+                 run 'clauth capture {name}' again{rollback_note}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FirstAccountRefusal {}
+
+/// Whether the macOS Keychain item holds the login `name`'s new store holds.
+#[cfg(target_os = "macos")]
+fn item_holds_created_login(name: &ProfileName) -> bool {
+    crate::claude::install_source_path(name)
+        .is_ok_and(|source| crate::claude::bare_item_holds_store_login(&source))
+}
+
+/// Off macOS no item exists to hold it.
+#[cfg(not(target_os = "macos"))]
+fn item_holds_created_login(_name: &ProfileName) -> bool {
+    false
 }
 
 /// Capture-name collision (issue #7): replace an EXISTING profile's credential
@@ -5998,13 +6624,19 @@ pub(crate) fn overwrite_captured_profile_held(
 /// produces. Keeps name, model, env, and chain slot. When it's the active
 /// profile, clear the live `~/.claude` link and deactivate — a credential-less
 /// profile can't be meaningfully active, and the honest state is "no active".
+/// `answer` is what the caller asked about a live login no account stores,
+/// which that clear would remove.
 ///
 /// An account with a proxy claim keeps its stored chain: the log out blanks its
 /// api key instead ([`clear_profile_api_key`]), the claim read under this hold
 /// because the record's writers take the same flock, so a record landing after
 /// the caller picked this arm is seen. A key blank needs no refusal sentence,
 /// and a config it cannot load fails it with that load's own error.
-pub(crate) fn clear_profile_credentials(config: &mut AppConfig, name: &ProfileName) -> Result<()> {
+pub(crate) fn clear_profile_credentials(
+    config: &mut AppConfig,
+    name: &ProfileName,
+    answer: UnsavedLoginAnswer,
+) -> Result<()> {
     let blanked_login = with_state_lock(|held| {
         if crate::profile::stored_proxy_claim_failing_closed(name)
             != crate::profile::ProxyClaim::None
@@ -6027,6 +6659,10 @@ pub(crate) fn clear_profile_credentials(config: &mut AppConfig, name: &ProfileNa
             bail!("profile '{name}' not found");
         }
         let was_active = state.active_profile.as_ref() == Some(name);
+        // Before the blank below, so a refusal leaves the stored login too.
+        if was_active {
+            refuse_unsaved_live_login(name, UnsavedLoginOp::LogOut, answer)?;
+        }
         let profile = config
             .find_mut(name)
             .with_context(|| format!("profile '{name}' not found"))?;

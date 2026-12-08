@@ -523,6 +523,7 @@ fn switch_profile_refuses_a_target_deleted_on_disk() {
         &crate::profile::ProfileName::from("victim"),
         false,
         &guard,
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("delete");
     drop(guard);
@@ -1242,6 +1243,158 @@ fn an_explicit_switch_cannot_slip_between_the_auto_decision_and_its_dispatch() {
 fn an_explicit_switch_cannot_slip_between_the_auto_off_decision_and_its_dispatch() {
     let _home = HomeSandbox::new();
     assert_explicit_switch_waits_out_the_auto_transaction(crate::fallback::SwitchAction::Off, "c");
+}
+
+/// A rotating login pair, the shape a fresh `/login` leaves in the live file.
+fn rotating_login(refresh: &str, access: &str) -> crate::profile::ClaudeCredentials {
+    crate::profile::ClaudeCredentials {
+        claude_ai_oauth: Some(crate::profile::OAuthToken {
+            access_token: access.to_string(),
+            refresh_token: Some(refresh.to_string()),
+            expires_at: None,
+            scopes: None,
+            subscription_type: None,
+            ..crate::profile::OAuthToken::default_extra()
+        }),
+    }
+}
+
+/// A spent wrap-off chain whose active `a` holds `stored_a`, whose sibling `b`
+/// holds `stored_b`, and whose live file holds `live`, a file that differs
+/// from what `a` installs.
+fn diverged_wrap_off_fixture(
+    stored_a: Option<crate::profile::ClaudeCredentials>,
+    stored_b: Option<crate::profile::ClaudeCredentials>,
+    live: &crate::profile::ClaudeCredentials,
+) -> (AppConfig, HashMap<String, crate::usage::UsageInfo>) {
+    let (mut config, usage_map) = seed_auto_dispatch_fixture(96.0, 96.0, true);
+    for (name, stored) in [("a", stored_a), ("b", stored_b)] {
+        let profile = config
+            .profiles
+            .iter_mut()
+            .find(|p| p.name.as_str() == name)
+            .expect("the seed holds the profile");
+        profile.credentials = stored;
+        save_profile(profile).expect("persist the stored login");
+    }
+    crate::testutil::write_live_creds(live);
+    assert!(
+        matches!(
+            crate::claude::classify_credentials_link(&"a".into()),
+            Ok(crate::claude::LinkState::Diverged)
+        ),
+        "fixture control: the live file differs from what `a` installs"
+    );
+    (config, usage_map)
+}
+
+/// The startup one-shot's wrap-off over an unsaved login: the whole chain
+/// spent, `switch_off_when_spent` on, a fresh `/login` in the live file. The
+/// daemon's wrap-off drain skips that switch-off and the TUI's asks first; the
+/// one-shot skips it too, so the live file keeps the login.
+#[test]
+fn the_startup_one_shot_never_switches_off_over_an_unsaved_login() {
+    let _home = HomeSandbox::new();
+    let (config, usage_map) = diverged_wrap_off_fixture(
+        Some(rotating_login("rt-stored", "at-stored")),
+        None,
+        &rotating_login("rt-fresh", "at-fresh"),
+    );
+    assert!(
+        crate::claude::live_diverged_and_unsaved(&"a".into()).expect("classify the live login"),
+        "fixture control: the live login is unsaved"
+    );
+    let live = crate::claude::claude_credentials_path().expect("live path");
+    let before = std::fs::read(&live).expect("the fixture wrote a live login");
+    let stores = one_shot_stores(&config, &usage_map);
+
+    let (config, action) =
+        through_handle(config, |h| stores.run(h, None).expect("the one-shot runs"));
+
+    assert!(
+        std::fs::read(&live).ok() == Some(before),
+        "the unsaved login stays in the live file, byte for byte"
+    );
+    assert_eq!(action, None, "the one-shot skips the switch-off");
+    assert!(config.is_active(&crate::profile::ProfileName::from("a")));
+    assert_eq!(persisted_active(), "a");
+}
+
+/// Run the one-shot over a fixture and expect the wrap-off to land.
+fn assert_the_one_shot_switches_off(
+    config: AppConfig,
+    usage_map: &HashMap<String, crate::usage::UsageInfo>,
+) {
+    let stores = one_shot_stores(&config, usage_map);
+    let (config, action) =
+        through_handle(config, |h| stores.run(h, None).expect("the one-shot runs"));
+    assert_eq!(action, Some(crate::fallback::SwitchAction::Off));
+    assert!(!config.is_active(&crate::profile::ProfileName::from("a")));
+}
+
+/// The near misses the skip must let through: a live file that differs from
+/// `a`'s store but whose login the switch-off cannot lose still switches off
+/// at startup. A logged-out shell holds no login.
+#[test]
+fn the_startup_one_shot_switches_off_over_a_logged_out_shell() {
+    let _home = HomeSandbox::new();
+    let (config, usage_map) = diverged_wrap_off_fixture(
+        Some(rotating_login("rt-stored", "at-stored")),
+        None,
+        &rotating_login("", ""),
+    );
+    assert!(crate::claude::live_credentials_are_shell());
+
+    assert_the_one_shot_switches_off(config, &usage_map);
+}
+
+/// A first login on a login-less `a` is adopted into `a`'s store before the
+/// clear.
+#[test]
+fn the_startup_one_shot_switches_off_over_a_first_login_and_adopts_it() {
+    let _home = HomeSandbox::new();
+    let (config, usage_map) =
+        diverged_wrap_off_fixture(None, None, &rotating_login("rt-first", "at-first"));
+    assert!(crate::claude::is_first_login(&"a".into()).expect("classify the first login"));
+
+    assert_the_one_shot_switches_off(config, &usage_map);
+
+    let stored = load_profile(&"a".into()).expect("reload a").credentials;
+    assert_eq!(
+        stored.as_ref().and_then(|c| c.refresh_token()),
+        Some("rt-first"),
+        "the first login now lives in `a`'s store"
+    );
+}
+
+/// A login `b` already stores survives the clear in `b`'s store.
+#[test]
+fn the_startup_one_shot_switches_off_over_a_login_another_account_stores() {
+    let _home = HomeSandbox::new();
+    let held = rotating_login("rt-b", "at-b");
+    let (config, usage_map) = diverged_wrap_off_fixture(
+        Some(rotating_login("rt-stored", "at-stored")),
+        Some(held.clone()),
+        &held,
+    );
+    assert!(crate::claude::live_login_saved_elsewhere(&"a".into()));
+    let b_store =
+        crate::profile::profile_subpath(&"b".into(), "credentials.json").expect("b's store path");
+    let b_before = std::fs::read(&b_store).expect("read b's store");
+
+    assert_the_one_shot_switches_off(config, &usage_map);
+
+    let stored = load_profile(&"b".into()).expect("reload b").credentials;
+    assert_eq!(
+        stored.as_ref().and_then(|c| c.refresh_token()),
+        Some("rt-b"),
+        "`b` keeps the login in its store"
+    );
+    assert_eq!(
+        std::fs::read(&b_store).expect("re-read b's store"),
+        b_before,
+        "`b`'s store is left byte for byte"
+    );
 }
 
 /// The decide-then-hold gap's DISK half: a cross-process switch (the shape
@@ -4961,6 +5114,7 @@ fn clear_profile_credentials_expires_the_profile_ttl_clock() {
     clear_profile_credentials(
         &mut config,
         &crate::profile::ProfileName::from("ttl-logout"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("log out");
 
@@ -4985,6 +5139,7 @@ fn delete_profile_expires_the_profile_ttl_clock() {
         &crate::profile::ProfileName::from("ttl-del"),
         false,
         &rotation_guard("ttl-del"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("delete");
 
@@ -5468,6 +5623,7 @@ fn delete_active_api_profile_unwires_settings_endpoint() {
         &crate::profile::ProfileName::from("api-acct"),
         false,
         &rotation_guard("api-acct"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("delete active api profile");
 
@@ -5522,6 +5678,7 @@ fn delete_refuses_live_session_unless_forced() {
         &crate::profile::ProfileName::from("busy"),
         false,
         &rotation_guard("busy"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect_err("a live session must block an unforced delete");
     // Exact, and worded off the same `live session` noun as the `disable`
@@ -5543,6 +5700,7 @@ fn delete_refuses_live_session_unless_forced() {
         &crate::profile::ProfileName::from("busy"),
         true,
         &rotation_guard("busy"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("force overrides the live-session guard");
     assert!(
@@ -5587,6 +5745,7 @@ fn a_delete_with_no_force_flag_never_names_it_on_a_live_session() {
         false,
         false,
         &rotation_guard("busy"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect_err("a live session must block an unforced delete");
     assert_eq!(err.to_string(), "'busy' has a live session");
@@ -5649,6 +5808,7 @@ fn delete_rescues_a_dead_trees_transcript_before_removing_the_profile() {
         &crate::profile::ProfileName::from("gone"),
         false,
         &rotation_guard("gone"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("a rescued profile deletes");
 
@@ -5687,6 +5847,7 @@ fn delete_refuses_a_profile_with_unrescued_session_files_unless_forced() {
         &crate::profile::ProfileName::from("stuck"),
         false,
         &rotation_guard("stuck"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect_err("unrescued session files must block an unforced delete");
 
@@ -5716,6 +5877,7 @@ fn delete_refuses_a_profile_with_unrescued_session_files_unless_forced() {
         &crate::profile::ProfileName::from("stuck"),
         true,
         &rotation_guard("stuck"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("force deletes despite unrescued files");
     assert!(
@@ -5751,6 +5913,7 @@ fn a_delete_with_no_force_flag_names_unrescued_files_without_it() {
         false,
         false,
         &rotation_guard("stuck"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect_err("unrescued session files must block the delete");
 
@@ -5779,6 +5942,7 @@ fn a_forced_delete_still_rescues_a_dead_trees_transcript() {
         &crate::profile::ProfileName::from("forced"),
         true,
         &rotation_guard("forced"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("a forced delete succeeds");
 
@@ -5820,6 +5984,7 @@ fn delete_rescues_a_kept_tombstone_and_the_dead_tree_beside_it() {
         &crate::profile::ProfileName::from("both"),
         false,
         &rotation_guard("both"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("a profile whose trees all rescue deletes");
 
@@ -5863,6 +6028,7 @@ fn a_delete_refuses_a_dead_tree_it_could_not_retire() {
         &crate::profile::ProfileName::from("spared"),
         false,
         &rotation_guard("spared"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect_err("a dead tree left at its live name must block an unforced delete");
 
@@ -5910,6 +6076,7 @@ fn a_delete_refusal_names_the_first_unrescued_tree() {
         false,
         false,
         &rotation_guard("two"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect_err("unrescued session files must block the delete");
 
@@ -5944,6 +6111,7 @@ fn a_delete_takes_its_config_only_after_the_rescue() {
         false,
         false,
         &rotation_guard("late"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("a rescued profile deletes");
 
@@ -6007,6 +6175,7 @@ fn delete_refuses_a_profile_with_a_background_job_tree_unless_forced() {
         &crate::profile::ProfileName::from("busy"),
         false,
         &rotation_guard("busy"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect_err("a background job tree must block an unforced delete");
     assert_eq!(
@@ -6019,6 +6188,7 @@ fn delete_refuses_a_profile_with_a_background_job_tree_unless_forced() {
         &crate::profile::ProfileName::from("busy"),
         true,
         &rotation_guard("busy"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("force overrides the background-job guard");
     assert!(
@@ -6074,6 +6244,7 @@ fn a_job_under_another_profile_does_not_block_delete() {
         &crate::profile::ProfileName::from("busy"),
         false,
         &rotation_guard("busy"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("a job under busy2 must not block deleting busy");
 }
@@ -6111,6 +6282,7 @@ fn delete_refuses_while_a_job_record_cannot_be_read() {
         &crate::profile::ProfileName::from("busy"),
         false,
         &rotation_guard("busy"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect_err("an unreadable job store must refuse the unforced delete");
     assert_eq!(
@@ -6166,6 +6338,7 @@ fn delete_refuses_while_a_rotation_holds_the_lock() {
                 &crate::profile::ProfileName::from("rotating"),
                 false,
                 &rotation,
+                UnsavedLoginAnswer::Unasked,
             )
         });
 
@@ -6217,6 +6390,7 @@ fn delete_refuses_while_a_rotation_holds_the_lock() {
         &crate::profile::ProfileName::from("rotating"),
         false,
         &rotation_guard("rotating"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("the delete goes through once the rotation releases");
     assert!(
@@ -6637,6 +6811,7 @@ fn a_delete_does_not_release_the_lock_it_is_holding() {
         &crate::profile::ProfileName::from("victim"),
         false,
         &own,
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("delete");
 
@@ -7175,6 +7350,7 @@ fn delete_active_unwire_failure_keeps_profile_retryable() {
         &crate::profile::ProfileName::from("api-acct"),
         false,
         &rotation_guard("api-acct"),
+        UnsavedLoginAnswer::Unasked,
     );
     assert!(
         result.is_err(),
@@ -7314,8 +7490,12 @@ fn clear_profile_credentials_blanks_active_profile_keeping_shell() {
     };
     crate::profile::save_app_state(&config.state).expect("persist state");
 
-    clear_profile_credentials(&mut config, &crate::profile::ProfileName::from("acct"))
-        .expect("clear credentials");
+    clear_profile_credentials(
+        &mut config,
+        &crate::profile::ProfileName::from("acct"),
+        UnsavedLoginAnswer::Unasked,
+    )
+    .expect("clear credentials");
 
     let profile = config
         .find(&crate::profile::ProfileName::from("acct"))
@@ -7409,8 +7589,12 @@ fn clear_profile_credentials_non_active_and_no_sidecar_resurrection() {
     // Persist the profile list so `load_config` below can find both by name.
     crate::profile::save_app_state(&config.state).expect("persist state");
 
-    clear_profile_credentials(&mut config, &crate::profile::ProfileName::from("acct"))
-        .expect("clear credentials");
+    clear_profile_credentials(
+        &mut config,
+        &crate::profile::ProfileName::from("acct"),
+        UnsavedLoginAnswer::Unasked,
+    )
+    .expect("clear credentials");
 
     // The active profile and its live link are untouched — only "acct" changed.
     assert_eq!(
@@ -7788,7 +7972,9 @@ fn a_proxy_claim_landing_after_the_log_out_picked_its_arm_keeps_the_stored_chain
             let name_of = ProfileName::from(name);
             let store = crate::profile::profile_subpath(&name_of, "credentials.json").unwrap();
             let stored = std::fs::read(&store).unwrap();
-            let answer = clear_profile_credentials(&mut stale, &name_of).map_err(|e| e.to_string());
+            let answer =
+                clear_profile_credentials(&mut stale, &name_of, UnsavedLoginAnswer::Unasked)
+                    .map_err(|e| e.to_string());
             (
                 name,
                 answer,
@@ -10122,7 +10308,13 @@ fn a_codex_delete_postscript_says_the_operators_own_home_has_no_login() {
     let out = crate::out::OutCapture::new();
     {
         let _capture = out.capture_here();
-        crate::cmd_delete_codex(&config, "cx", true, false).expect("delete");
+        crate::cmd_delete_codex(
+            &config,
+            "cx",
+            &mut crate::DeleteConfirm::<std::io::Empty>::Yes,
+            false,
+        )
+        .expect("delete");
     }
 
     assert_eq!(
@@ -10162,7 +10354,13 @@ fn a_codex_delete_postscript_says_the_carried_operator_home_is_unaffected() {
     let out = crate::out::OutCapture::new();
     {
         let _capture = out.capture_here();
-        crate::cmd_delete_codex(&config, "cx", true, false).expect("delete");
+        crate::cmd_delete_codex(
+            &config,
+            "cx",
+            &mut crate::DeleteConfirm::<std::io::Empty>::Yes,
+            false,
+        )
+        .expect("delete");
     }
 
     assert_eq!(
@@ -10208,7 +10406,13 @@ fn a_codex_delete_postscript_says_the_default_home_went_too() {
     let out = crate::out::OutCapture::new();
     {
         let _capture = out.capture_here();
-        crate::cmd_delete_codex(&config, "cx1", true, false).expect("delete");
+        crate::cmd_delete_codex(
+            &config,
+            "cx1",
+            &mut crate::DeleteConfirm::<std::io::Empty>::Yes,
+            false,
+        )
+        .expect("delete");
     }
 
     assert_eq!(
@@ -11109,6 +11313,7 @@ fn deleting_a_profile_revokes_its_gateway_client_token() {
         &crate::profile::ProfileName::from("gone"),
         false,
         &rotation_guard("gone"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("delete");
     assert_eq!(stored_tokens(), format!("[tokens]\nkeep = \"{keep}\"\n"));
@@ -11135,6 +11340,7 @@ fn deleting_the_profile_holding_the_last_token_refuses_while_the_gateway_require
         &crate::profile::ProfileName::from("only"),
         false,
         &rotation_guard("only"),
+        UnsavedLoginAnswer::Unasked,
     );
     assert_eq!(
         refused.map_err(|e| format!("{e:#}")),
@@ -11155,6 +11361,7 @@ fn deleting_the_profile_holding_the_last_token_refuses_while_the_gateway_require
         &crate::profile::ProfileName::from("only"),
         false,
         &rotation_guard("only"),
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("an open gateway lets the last token go");
     assert_eq!(stored_tokens(), "[tokens]\n");
@@ -11413,6 +11620,7 @@ fn delete(config: &mut AppConfig, name: &str) -> std::result::Result<(), String>
         &crate::profile::ProfileName::from(name),
         false,
         &rotation_guard(name),
+        UnsavedLoginAnswer::Unasked,
     )
     .map_err(|e| format!("{e:#}"))
 }
@@ -11838,7 +12046,7 @@ fn a_login_clear_retires_the_spent_record() {
     let name = ProfileName::from("record-clear");
     let mut config = profile_with_a_corrupt_spent_record(&name);
 
-    clear_profile_credentials(&mut config, &name).expect("clear");
+    clear_profile_credentials(&mut config, &name, UnsavedLoginAnswer::Unasked).expect("clear");
 
     assert!(
         !crate::profile::profile_dir(&name)
@@ -11936,7 +12144,7 @@ fn an_oauth_log_out_forgets_this_processs_reading_and_disk_cache() {
     seed_oauth_memory(&stores, "acct", 90_000);
 
     let mut config = inactive_config(profile);
-    clear_profile_credentials(&mut config, &name).expect("log out");
+    clear_profile_credentials(&mut config, &name, UnsavedLoginAnswer::Unasked).expect("log out");
     apply_pending_forgets(&stores);
 
     assert!(
@@ -11996,7 +12204,7 @@ fn an_own_change_is_forgotten_once_across_a_reload_compare() {
     let base = epoch_value(&name, Half::OAuth);
 
     let mut config = inactive_config(profile);
-    clear_profile_credentials(&mut config, &name).expect("log out");
+    clear_profile_credentials(&mut config, &name, UnsavedLoginAnswer::Unasked).expect("log out");
     apply_pending_forgets(&stores);
     assert_eq!(
         epoch_value(&name, Half::OAuth),
@@ -12044,7 +12252,7 @@ fn the_compare_drains_pending_forgets_before_comparing() {
 
     // The change site notes the forget but does NOT apply it.
     let mut config = inactive_config(profile);
-    clear_profile_credentials(&mut config, &name).expect("log out");
+    clear_profile_credentials(&mut config, &name, UnsavedLoginAnswer::Unasked).expect("log out");
 
     reload_and_forget(&stores, std::slice::from_ref(&name));
     assert_eq!(
@@ -13115,7 +13323,7 @@ fn a_hybrid_oauth_log_out_keeps_the_provider_reading() {
         .insert("hybrid".to_string(), crate::usage::FetchStatus::Fresh);
 
     let mut config = inactive_config(profile);
-    clear_profile_credentials(&mut config, &name).expect("log out");
+    clear_profile_credentials(&mut config, &name, UnsavedLoginAnswer::Unasked).expect("log out");
     apply_pending_forgets(&stores);
 
     assert!(
@@ -13673,7 +13881,7 @@ fn a_hybrid_oauth_log_out_keeps_the_throughput_record() {
     let stores = empty_memory_stores();
 
     let mut config = inactive_config(profile);
-    clear_profile_credentials(&mut config, &name).expect("log out");
+    clear_profile_credentials(&mut config, &name, UnsavedLoginAnswer::Unasked).expect("log out");
     apply_pending_forgets(&stores);
 
     assert!(
@@ -13725,7 +13933,7 @@ fn the_throughput_identity_reads_the_effective_endpoint_on_both_sides() {
     );
 
     record();
-    clear_profile_credentials(&mut config, &name).expect("log out");
+    clear_profile_credentials(&mut config, &name, UnsavedLoginAnswer::Unasked).expect("log out");
     apply_pending_forgets(&stores);
     assert!(
         !has_record(),
@@ -14009,7 +14217,14 @@ fn deleting_an_account_forgets_both_halves() {
 
     let mut config = inactive_config(profile);
     let rotation = crate::actions::rotation_guard_for_mutation(&name).expect("rotation guard");
-    delete_profile(&mut config, &name, false, &rotation).expect("delete");
+    delete_profile(
+        &mut config,
+        &name,
+        false,
+        &rotation,
+        UnsavedLoginAnswer::Unasked,
+    )
+    .expect("delete");
     apply_pending_forgets(&stores);
 
     assert!(
@@ -14058,7 +14273,14 @@ fn a_delete_then_recreate_forgets_the_old_reading() {
 
     let mut config = inactive_config(profile);
     let rotation = crate::actions::rotation_guard_for_mutation(&name).expect("rotation guard");
-    delete_profile(&mut config, &name, false, &rotation).expect("delete");
+    delete_profile(
+        &mut config,
+        &name,
+        false,
+        &rotation,
+        UnsavedLoginAnswer::Unasked,
+    )
+    .expect("delete");
     apply_pending_forgets(&stores);
 
     capture_into_profile(
@@ -14209,7 +14431,12 @@ fn a_rename_moves_and_a_forget_clears_the_weekly_reset_kicks_entry() {
         "the new name holds the moved weekly_reset_kicks entry"
     );
 
-    clear_profile_credentials(&mut config, &ProfileName::from("new")).expect("clear");
+    clear_profile_credentials(
+        &mut config,
+        &ProfileName::from("new"),
+        UnsavedLoginAnswer::Unasked,
+    )
+    .expect("clear");
     apply_pending_forgets(&stores);
 
     assert!(
@@ -14656,7 +14883,7 @@ fn logging_out_a_profile_without_a_pair_keeps_its_reading() {
     let _home = HomeSandbox::new();
     let (name, stores) = minted_with_reading("setup", None, "sk-ant-oat01-A");
     let mut config = inactive_config(load_profile(&name).expect("load"));
-    clear_profile_credentials(&mut config, &name).expect("log out");
+    clear_profile_credentials(&mut config, &name, UnsavedLoginAnswer::Unasked).expect("log out");
     crate::usage::apply_pending_forgets(&stores);
     assert_eq!(reading_kept(&name, &stores), (true, true));
 }
@@ -14844,7 +15071,7 @@ fn logging_out_the_pair_beside_a_setup_token_hands_the_identity_to_the_token() {
     let (name, stores) =
         minted_with_reading("paired", Some(oauth_pair("access-A")), "sk-ant-oat01-A");
     let mut config = inactive_config(load_profile(&name).expect("load"));
-    clear_profile_credentials(&mut config, &name).expect("log out");
+    clear_profile_credentials(&mut config, &name, UnsavedLoginAnswer::Unasked).expect("log out");
     crate::usage::apply_pending_forgets(&stores);
     assert_eq!(reading_kept(&name, &stores), (false, false));
     assert_eq!(
@@ -15757,6 +15984,7 @@ fn delete_profile_stops_a_tree_supervisor_first() {
             &crate::profile::ProfileName::from("victim"),
             false,
             &guard,
+            UnsavedLoginAnswer::Unasked,
         )
         .expect("delete");
         drop(guard);
@@ -15818,6 +16046,7 @@ fn delete_profile_refuses_when_a_supervisor_lands_after_the_stop() {
         &crate::profile::ProfileName::from("victim"),
         false,
         &guard,
+        UnsavedLoginAnswer::Unasked,
     )
     .expect_err("a supervisor landing after the stop must refuse the delete");
     drop(guard);
@@ -15875,6 +16104,7 @@ fn delete_profile_with_force_still_stops_a_verifiable_supervisor() {
         &crate::profile::ProfileName::from("victim"),
         true,
         &guard,
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("forced delete");
     drop(guard);
@@ -15927,6 +16157,7 @@ fn delete_profile_refuses_a_verified_supervisor_that_ignores_sigterm() {
         &crate::profile::ProfileName::from("victim"),
         false,
         &guard,
+        UnsavedLoginAnswer::Unasked,
     )
     .expect_err("a verified supervisor that ignores SIGTERM must refuse the delete");
     drop(guard);
@@ -15985,6 +16216,7 @@ fn delete_profile_with_force_removes_a_verified_supervisor_that_ignores_sigterm(
         &crate::profile::ProfileName::from("victim"),
         true,
         &guard,
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("a forced delete removes a wedged verified supervisor's tree");
     drop(guard);
@@ -16041,6 +16273,7 @@ fn delete_profile_spares_a_tree_whose_post_signal_liveness_read_fails() {
         &crate::profile::ProfileName::from("victim"),
         false,
         &guard,
+        UnsavedLoginAnswer::Unasked,
     )
     .expect_err("a failed post-signal liveness read must refuse the delete");
     drop(guard);
@@ -16119,6 +16352,7 @@ fn delete_wedges_when_any_wait_read_saw_the_supervisor_alive() {
         &crate::profile::ProfileName::from("victim"),
         false,
         &guard,
+        UnsavedLoginAnswer::Unasked,
     )
     .expect_err("a supervisor read alive during the wait must refuse the delete");
     drop(guard);
@@ -16195,6 +16429,7 @@ fn delete_profile_refuses_an_unverifiable_supervisor_tree() {
         &crate::profile::ProfileName::from("victim"),
         false,
         &guard,
+        UnsavedLoginAnswer::Unasked,
     )
     .expect_err("an unverifiable supervisor must refuse the delete");
     drop(guard);
@@ -16256,6 +16491,7 @@ fn delete_profile_removes_a_tree_with_a_symlinked_daemon_lock() {
         &crate::profile::ProfileName::from("victim"),
         false,
         &guard,
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("a symlinked lock removes with no stop");
     drop(guard);
@@ -16308,6 +16544,7 @@ fn delete_profile_with_force_removes_an_unverifiable_supervisor_tree() {
         &crate::profile::ProfileName::from("victim"),
         true,
         &guard,
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("forced delete");
     drop(guard);
@@ -16432,6 +16669,7 @@ fn a_refused_delete_of_the_active_profile_leaves_it_wired() {
         &crate::profile::ProfileName::from("api-acct"),
         false,
         &guard,
+        UnsavedLoginAnswer::Unasked,
     );
     drop(guard);
     let after = crate::claude::read_claude_endpoint_config().expect("read endpoint");
@@ -17161,7 +17399,7 @@ fn a_clear_keeps_a_peer_edit_to_another_field() {
     let (_a, b) = seed_two_captured();
     let mut stale = crate::profile::load_config().expect("stale read");
     peer_sets_a_ceiling(&b);
-    clear_profile_credentials(&mut stale, &b).expect("clear");
+    clear_profile_credentials(&mut stale, &b, UnsavedLoginAnswer::Unasked).expect("clear");
     let disk = crate::profile::load_profile(&b).expect("reload");
     assert_eq!(
         disk.max_auto_spend,
@@ -17592,7 +17830,14 @@ fn deleting_a_switched_off_coverer_gives_the_user_value_back() {
             .is_some()
     );
     let rotation = crate::actions::rotation_guard_for_mutation(&a).expect("rotation guard");
-    delete_profile(&mut config, &a, false, &rotation).expect("delete a");
+    delete_profile(
+        &mut config,
+        &a,
+        false,
+        &rotation,
+        UnsavedLoginAnswer::Unasked,
+    )
+    .expect("delete a");
     drop(rotation);
     assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
     assert_eq!(
@@ -17616,7 +17861,14 @@ fn deleting_the_active_coverer_gives_the_user_value_back() {
     .expect("edit active a");
     assert_eq!(live_endpoint().as_deref(), Some("mine"), "a covers");
     let rotation = crate::actions::rotation_guard_for_mutation(&a).expect("rotation guard");
-    delete_profile(&mut config, &a, false, &rotation).expect("delete a");
+    delete_profile(
+        &mut config,
+        &a,
+        false,
+        &rotation,
+        UnsavedLoginAnswer::Unasked,
+    )
+    .expect("delete a");
     drop(rotation);
     assert_eq!(
         live_endpoint().as_deref(),
@@ -18600,7 +18852,8 @@ fn logging_out_the_active_account_never_reads_as_an_older_clauths_switch() {
         e.insert("ENDPOINT".to_string(), "user".to_string());
     })
     .expect("edit inactive b");
-    clear_profile_credentials(&mut config, &a).expect("log out active a");
+    clear_profile_credentials(&mut config, &a, UnsavedLoginAnswer::Unasked)
+        .expect("log out active a");
     assert_eq!(
         crate::profile::load_app_state()
             .expect("state")
@@ -18695,7 +18948,8 @@ fn a_log_out_after_an_older_clauths_cover_never_leaves_its_value_as_the_users() 
     let (a, b) = seed_two_captured();
     let mut config = crate::profile::load_config().expect("read");
     older_clauth_covers_with_b(&mut config, &a, &b);
-    clear_profile_credentials(&mut config, &b).expect("log out active b");
+    clear_profile_credentials(&mut config, &b, UnsavedLoginAnswer::Unasked)
+        .expect("log out active b");
     config = crate::profile::load_config().expect("re-read");
     assert!(switch_profile_locked(&mut config, &a).expect("switch to a"));
     assert_eq!(live_endpoint(), None, "b's value never stays as the user's");
@@ -19700,6 +19954,54 @@ fn a_switch_whose_store_write_fails_over_an_unparseable_config_fails() {
     );
 }
 
+/// A first create's refusal names the store that refused: the live file with
+/// the name to capture under, the Keychain with another name to pick, and the
+/// Keychain's refusal stands alone. A failure no guard raised blames no store
+/// and keeps its cause.
+#[test]
+fn a_first_create_refusal_names_the_store_that_refused() {
+    let _home = HomeSandbox::new();
+    foreign_plain_live_login();
+    let mut config = empty_config();
+    let file_refusal = capture_into_profile(
+        &mut config,
+        "work".to_string(),
+        crate::profile::ModelSettings::default(),
+        None,
+        login_snapshot("work", None),
+    )
+    .expect_err("the file guard refuses");
+    assert_eq!(
+        format!("{file_refusal:#}"),
+        "profile 'work' not created, the attempt was rolled back: the live \
+         ~/.claude/.credentials.json holds a login no profile owns. Save it first with 'clauth \
+         capture work', or with the '+ capture current login' row on the '+ new' form: refusing \
+         to replace .credentials.json: live file differs from profile 'work'"
+    );
+
+    let work = ProfileName::from("work");
+    let footprint = CreateFootprint::read(&work).expect("footprint");
+    let keychain_refusal = rollback_first_account_create(
+        &work,
+        &footprint,
+        crate::claude::bare_item_changed_refusal(crate::claude::BareItemWriter::Switch),
+    );
+    assert_eq!(
+        format!("{keychain_refusal:#}"),
+        "profile 'work' not created, the attempt was rolled back: the macOS Keychain holds a \
+         login no profile owns. Save it first with 'clauth capture <name>' under another name, \
+         or with the '+ capture current login' row on the '+ new' form"
+    );
+
+    let footprint = CreateFootprint::read(&work).expect("footprint");
+    let publish_failure =
+        rollback_first_account_create(&work, &footprint, anyhow::anyhow!("publish failed"));
+    assert_eq!(
+        format!("{publish_failure:#}"),
+        "profile 'work' not created, the attempt was rolled back: publish failed"
+    );
+}
+
 /// The #72 link refusal's rollback removes only what the create wrote: a dir
 /// already at the name keeps what it held.
 #[test]
@@ -19855,8 +20157,15 @@ fn a_delete_strips_an_env_key_a_peer_stamped_for_the_deleted_account() {
             .contains(&"PEER_KEY".to_string()),
         "control: the peer stamped its key live"
     );
-    delete_profile_taking_config(|| &mut stale, &a, false, false, &rotation_guard("a"))
-        .expect("delete");
+    delete_profile_taking_config(
+        || &mut stale,
+        &a,
+        false,
+        false,
+        &rotation_guard("a"),
+        UnsavedLoginAnswer::Unasked,
+    )
+    .expect("delete");
     assert!(
         !crate::claude::claude_settings_env_keys()
             .expect("read settings")
@@ -20079,7 +20388,12 @@ fn a_clear_keeps_the_switch_and_chain_edit_made_meanwhile() {
     let _home = HomeSandbox::new();
     seed_two_captured();
     let (mut stale, meantime) = stale_config_and_meantime();
-    clear_profile_credentials(&mut stale, &crate::profile::ProfileName::from("a")).expect("clear");
+    clear_profile_credentials(
+        &mut stale,
+        &crate::profile::ProfileName::from("a"),
+        UnsavedLoginAnswer::Unasked,
+    )
+    .expect("clear");
     let after = crate::profile::load_app_state().expect("after");
     assert_eq!(
         after.active_profile, meantime.active_profile,
@@ -20192,6 +20506,7 @@ fn a_delete_keeps_the_switch_and_chain_edit_made_meanwhile() {
         false,
         false,
         &rotation,
+        UnsavedLoginAnswer::Unasked,
     )
     .expect("delete");
     let after = crate::profile::load_app_state().expect("after");
@@ -20318,7 +20633,8 @@ fn a_clear_refuses_a_profile_deleted_meanwhile() {
         Ok(())
     })
     .expect("peer delete");
-    let err = clear_profile_credentials(&mut stale, &a).expect_err("clear must refuse");
+    let err = clear_profile_credentials(&mut stale, &a, UnsavedLoginAnswer::Unasked)
+        .expect_err("clear must refuse");
     assert_eq!(err.to_string(), "profile 'a' not found");
     assert!(
         !crate::profile::profile_dir(&a)
@@ -20478,7 +20794,15 @@ fn a_delete_over_a_stale_config_keeps_the_live_slot_on_the_switched_to_profile()
     })
     .expect("meantime switch to b");
     let rotation = rotation_guard("a");
-    delete_profile_offering(&mut stale, &a, false, false, &rotation).expect("delete");
+    delete_profile_offering(
+        &mut stale,
+        &a,
+        false,
+        false,
+        &rotation,
+        UnsavedLoginAnswer::Unasked,
+    )
+    .expect("delete");
     assert_eq!(
         crate::claude::classify_credentials_link(&b).expect("classify"),
         crate::claude::LinkState::LinkedTo,
@@ -20637,20 +20961,21 @@ fn every_save_app_state_call_under_src_is_a_known_site() {
 ///
 /// No live apply follows:
 /// - blanking and rollback: `actions.rs` `clear_profile_credentials`,
-///   `undo_unregistered_create`;
+///   `take_back_live_link`;
 /// - the relinks: `actions.rs` `rename_profile`, `relink_login_saved_elsewhere`,
 ///   `repoint_link_into_moved_dir`, `while_disk_names_active`,
 ///   `switch_profile_cli`, `switch_profile_noninteractive`; `tui/app.rs`
 ///   `switch_to`, `perform_clear_session_token`, `relink_at_boot`,
-///   `run_discard_divergence`, `run_divergence_choice`, `start_rolling_switch`,
+///   `run_discard_divergence`, `run_divergence_answer`, `start_rolling_switch`,
 ///   `run_body` (shutdown); `claude.rs` `adopt_first_login`; `daemon/mod.rs`
-///   `boot`; `main.rs` `clear_after_persist`, `cmd_rolling_token`,
+///   `relink_active_at_boot`; `main.rs` `clear_after_persist`, `cmd_rolling_token`,
 ///   `cmd_static_token`; `oauth.rs` `try_adopt_live_rotation`; `runtime.rs`
 ///   `relink_to_canonical`;
 /// - the marker views that mirror memory alone, wherever they sit: `actions.rs`
 ///   `mirror_active_on_disk` and its callers' own calls in the three switch
-///   flavors (at the top of each, before its pre-check) and in
-///   `outgoing_env_keys_with_marker_cleared`;
+///   flavors (at the top of each, before its pre-check), in
+///   `outgoing_env_keys_with_marker_cleared` and in `daemon/tick.rs`
+///   `drain_pending_switch`'s decision read;
 /// - the delete's and the rename's marker writes: `profile.rs` `remove` (the
 ///   delete's marker clear, reached through `delete_profile_inner`'s save after
 ///   its pre-checked blanking apply) and `rename_all_occurrences` (the rename's
@@ -20857,7 +21182,7 @@ actions.rs::switch_profile_locked_with::mirror_active_on_disk 1
 actions.rs::switch_profile_noninteractive::mirror_active_on_disk 2
 actions.rs::switch_profile_reconciled_for_gated::force_link_profile_credentials 2
 actions.rs::switch_profile_reconciled_for_gated::mirror_active_on_disk 1
-actions.rs::undo_unregistered_create::detach_credentials_link 1
+actions.rs::take_back_live_link::detach_credentials_link 1
 actions.rs::while_disk_names_active::mirror_active_on_disk 1
 claude.rs::adopt_first_login::force_link_profile_credentials 1
 claude.rs::clear_claude_credentials::keychain_sign_out 1
@@ -20871,7 +21196,8 @@ claude.rs::link_profile_credentials::keychain_mirror_source 1
 claude.rs::link_profile_credentials::publish_credential_link 1
 claude.rs::restore_bare_item::keychain_mirror_source 1
 claude.rs::restore_bare_item::keychain_sign_out 1
-daemon/mod.rs::boot::link_profile_credentials 1
+daemon/mod.rs::relink_active_at_boot::link_profile_credentials 1
+daemon/tick.rs::attempt_switch_winner::mirror_active_on_disk 1
 daemon/tick.rs::follow_live_login_inner::set_active 1
 harness.rs::force_install_credentials::force_link_profile_credentials 1
 harness.rs::force_install_credentials::install_credentials 1
@@ -20898,7 +21224,7 @@ tui/app.rs::perform_clear_session_token::force_link_profile_credentials 1
 tui/app.rs::relink_at_boot::link_profile_credentials 1
 tui/app.rs::run_body::detach_credentials_link 1
 tui/app.rs::run_discard_divergence::force_link_profile_credentials 1
-tui/app.rs::run_divergence_choice::force_link_profile_credentials 1
+tui/app.rs::run_divergence_answer::force_link_profile_credentials 1
 tui/app.rs::start_rolling_switch::force_link_profile_credentials 1
 tui/app.rs::switch_to::mirror_active_on_disk 1
 usage/scheduler.rs::apply_codex_switch_leased::set_active 1
@@ -20928,7 +21254,8 @@ fn a_clear_refuses_an_off_roster_name_with_a_leftover_dir() {
         },
         profiles: vec![profile],
     };
-    let err = clear_profile_credentials(&mut stale, &a).expect_err("clear must refuse");
+    let err = clear_profile_credentials(&mut stale, &a, UnsavedLoginAnswer::Unasked)
+        .expect_err("clear must refuse");
     assert_eq!(err.to_string(), "profile 'a' not found");
     assert!(
         crate::profile::profile_dir(&a)
@@ -22776,6 +23103,26 @@ fn a_store_write_refusal_reflects_as_its_sentence() {
     );
 }
 
+/// An unread item's refusal landing at the write, past a settle whose read
+/// worked, reflects as its sentence too.
+#[test]
+fn an_unread_item_refusal_at_the_write_reflects_as_its_sentence() {
+    use crate::claude::{BareItemUnplaced, BareItemWriter};
+    let err = SwitchError::Failed(
+        BareItemUnplaced::Unread
+            .refusal(BareItemWriter::Switch)
+            .context("failed to relink"),
+    );
+    assert_eq!(
+        err.deep_refusal().as_deref(),
+        Some(
+            "could not read the macOS Keychain, and it may hold a login no clauth account has \
+             saved; not switching, so that login is not lost; run the command again from a \
+             terminal to choose"
+        )
+    );
+}
+
 /// `clauth <active>` with nothing diverged switches nothing, so it prints
 /// nothing.
 #[test]
@@ -24578,7 +24925,14 @@ fn deleting_the_active_account_gives_back_the_model_values_its_rows_replaced() {
     let (mut config, _a, b) = the_users_models_on_a_with_rows_on_b();
     assert!(switch_profile_locked(&mut config, &b).expect("switch to b"));
     let rotation = crate::actions::rotation_guard_for_mutation(&b).expect("rotation guard");
-    delete_profile(&mut config, &b, false, &rotation).expect("delete b");
+    delete_profile(
+        &mut config,
+        &b,
+        false,
+        &rotation,
+        UnsavedLoginAnswer::Unasked,
+    )
+    .expect("delete b");
     drop(rotation);
     assert_eq!(live_models(), models_tagged("mine"));
 }
@@ -25044,7 +25398,7 @@ fn logging_out_the_active_account_first_after_the_upgrade_leaves_its_rows_to_the
     let got = UPGRADES.map(|(label, forget)| {
         let _home = HomeSandbox::new();
         let (mut config, a, b) = as_of_the_upgrade_with_a_pick_of_cs(forget);
-        clear_profile_credentials(&mut config, &a).expect("log a out");
+        clear_profile_credentials(&mut config, &a, UnsavedLoginAnswer::Unasked).expect("log a out");
         assert_eq!(
             live_models(),
             a_rows_and_the_pick(),
@@ -25299,7 +25653,7 @@ fn a_frozen_account_renamed_before_the_next_apply_keeps_its_rows_clauths() {
         let mut config = crate::profile::load_config().expect("read");
         land_on_rows(&mut config, &a, &b);
         forget();
-        clear_profile_credentials(&mut config, &a).expect("log a out");
+        clear_profile_credentials(&mut config, &a, UnsavedLoginAnswer::Unasked).expect("log a out");
         let renamed = crate::profile::ProfileName::from("a2");
         rename_profile(&mut config, &a, &renamed, &rotation_guard("a")).expect("rename a");
         assert!(
@@ -25369,7 +25723,7 @@ fn frozen_at_a_after_the_upgrade(
     config = crate::profile::load_config().expect("re-read");
     land_on_rows(&mut config, &a, &b);
     forget();
-    clear_profile_credentials(&mut config, &a).expect("log a out");
+    clear_profile_credentials(&mut config, &a, UnsavedLoginAnswer::Unasked).expect("log a out");
     assert_eq!(
         live_models(),
         models_tagged("a"),
@@ -25413,7 +25767,7 @@ fn a_marker_moved_back_onto_the_records_after_an_older_clauths_switch_still_read
         let (mut config, b, c) = frozen_at_a_after_the_upgrade(forget);
         old_clauth_switches(&mut config, &b, None);
         set_every_live_model("b");
-        clear_profile_credentials(&mut config, &b).expect("log b out");
+        clear_profile_credentials(&mut config, &b, UnsavedLoginAnswer::Unasked).expect("log b out");
         assert_eq!(
             crate::profile::load_app_state()
                 .expect("state")
@@ -25829,7 +26183,14 @@ fn a_refused_delete_of_the_active_account_leaves_the_live_link() {
     let live_before = std::fs::read(&settings).expect("read the live file");
     std::fs::write(base_env_path(), "{ torn").expect("tear the record");
     let rotation = crate::actions::rotation_guard_for_mutation(&a).expect("rotation guard");
-    let err = delete_profile(&mut config, &a, false, &rotation).expect_err("the delete refuses");
+    let err = delete_profile(
+        &mut config,
+        &a,
+        false,
+        &rotation,
+        UnsavedLoginAnswer::Unasked,
+    )
+    .expect_err("the delete refuses");
     drop(rotation);
     assert!(format!("{err:#}").contains(&base_env_refusal()), "{err:#}");
     assert_eq!(
@@ -26364,7 +26725,7 @@ fn a_save_landing_off_the_records_marker_keeps_the_foreign_move_for_the_models()
     config = crate::profile::load_config().expect("re-read");
     old_clauth_switches(&mut config, &c, None);
     set_every_live_model("c");
-    clear_profile_credentials(&mut config, &c).expect("log c out");
+    clear_profile_credentials(&mut config, &c, UnsavedLoginAnswer::Unasked).expect("log c out");
     assert_eq!(
         base_env_record()["marker"],
         "a",
@@ -26692,7 +27053,14 @@ fn deleting_the_active_account_removes_only_the_model_picker_clauth_wrote() {
     let mine = one_row_picker("mine");
     hand_set_model_picker(&mine);
     let rotation = crate::actions::rotation_guard_for_mutation(b).expect("rotation guard");
-    delete_profile(&mut config, b, false, &rotation).expect("delete b");
+    delete_profile(
+        &mut config,
+        b,
+        false,
+        &rotation,
+        UnsavedLoginAnswer::Unasked,
+    )
+    .expect("delete b");
     drop(rotation);
     assert_eq!(
         live_model_picker().as_ref(),
@@ -26703,7 +27071,14 @@ fn deleting_the_active_account_removes_only_the_model_picker_clauth_wrote() {
     assert!(switch_profile_locked(&mut config, a).expect("switch to a"));
     assert_eq!(live_model_picker(), Some(one_row_picker("a-model")));
     let rotation = crate::actions::rotation_guard_for_mutation(a).expect("rotation guard");
-    delete_profile(&mut config, a, false, &rotation).expect("delete a");
+    delete_profile(
+        &mut config,
+        a,
+        false,
+        &rotation,
+        UnsavedLoginAnswer::Unasked,
+    )
+    .expect("delete a");
     drop(rotation);
     assert_eq!(
         live_model_picker(),
@@ -26715,7 +27090,14 @@ fn deleting_the_active_account_removes_only_the_model_picker_clauth_wrote() {
     assert!(switch_profile_locked(&mut config, c).expect("switch to c"));
     assert_eq!(live_model_picker(), Some(one_row_picker("c-model")));
     let rotation = crate::actions::rotation_guard_for_mutation(c).expect("rotation guard");
-    delete_profile(&mut config, c, false, &rotation).expect("delete c");
+    delete_profile(
+        &mut config,
+        c,
+        false,
+        &rotation,
+        UnsavedLoginAnswer::Unasked,
+    )
+    .expect("delete c");
     drop(rotation);
     assert_eq!(live_model_picker(), None, "c's picker leaves with c");
 }
@@ -27187,8 +27569,15 @@ fn a_proxy_delete_with_an_unreadable_record_refuses_before_any_proxy_request() {
     let mut config = crate::profile::load_config().expect("read the config");
 
     let rotation = rotation_guard_for_mutation(&name).expect("rotation guard");
-    let err = delete_proxy_profile(&mut config, &name, true, &rotation, &record)
-        .expect_err("the delete refuses");
+    let err = delete_proxy_profile(
+        &mut config,
+        &name,
+        true,
+        &rotation,
+        &record,
+        UnsavedLoginAnswer::Unasked,
+    )
+    .expect_err("the delete refuses");
     drop(rotation);
 
     assert_eq!(err.to_string(), base_env_refusal());
@@ -27369,4 +27758,335 @@ fn the_fork_upgrade_keeps_the_operators_hand_set_models_across_switches() {
             .contains("keep_unset_models = true\n"),
         "the retired line rides every switch's save untouched"
     );
+}
+
+// ── the delete and log out holds keep an unsaved live login ─────────────────
+
+/// `a` active with a stored login, the live file holding a fresh `/login` no
+/// store holds. Returns the config the holds read and the live file's path.
+fn unsaved_live_login_fixture() -> (AppConfig, std::path::PathBuf) {
+    let mut a = Profile::new("a".to_string(), None, None);
+    a.credentials = Some(rotating_login("rt-stored", "at-stored"));
+    save_profile(&a).expect("store a's login");
+    crate::profile::save_app_state(&AppState {
+        profiles: vec!["a".into()],
+        active_profile: Some("a".into()),
+        ..AppState::default()
+    })
+    .expect("activate a");
+    crate::testutil::write_live_creds(&rotating_login("rt-fresh", "at-fresh"));
+    assert!(
+        crate::claude::live_diverged_and_unsaved(&"a".into()).expect("classify the live login"),
+        "fixture control: the live login is one no store holds"
+    );
+    let config = crate::profile::load_config().expect("load the fixture");
+    let live = crate::claude::claude_credentials_path().expect("live path");
+    (config, live)
+}
+
+/// A delete answered for the live login the question read refuses once
+/// another `/login` replaced it while the question was open: the answer never
+/// covered that login, so the live file and the account both stay.
+#[test]
+fn a_delete_answered_for_an_earlier_live_login_keeps_the_one_landed_since() {
+    let _home = HomeSandbox::new();
+    let (mut config, live) = unsaved_live_login_fixture();
+    let asked = crate::claude::live_file_fingerprint();
+    crate::testutil::write_live_creds(&rotating_login("rt-later", "at-later"));
+    let before = std::fs::read(&live).expect("read the live file");
+
+    let err = delete_profile_offering(
+        &mut config,
+        &"a".into(),
+        false,
+        true,
+        &rotation_guard("a"),
+        UnsavedLoginAnswer::Discard(asked),
+    )
+    .expect_err("the answer does not cover the login live now");
+
+    assert_eq!(
+        std::fs::read(&live).ok(),
+        Some(before),
+        "the live file keeps the later login"
+    );
+    assert!(
+        crate::profile::load_config()
+            .expect("reload")
+            .find(&"a".into())
+            .is_some(),
+        "the refused delete keeps the account"
+    );
+    assert_eq!(
+        err.to_string(),
+        "~/.claude holds a login no clauth account has saved, and deleting 'a' removes it"
+    );
+}
+
+/// The answer covering the live login the hold reads lets the delete remove it.
+#[test]
+fn a_delete_answered_for_the_live_login_removes_it() {
+    let _home = HomeSandbox::new();
+    let (mut config, live) = unsaved_live_login_fixture();
+    let asked = crate::claude::live_file_fingerprint();
+
+    delete_profile_offering(
+        &mut config,
+        &"a".into(),
+        false,
+        true,
+        &rotation_guard("a"),
+        UnsavedLoginAnswer::Discard(asked),
+    )
+    .expect("the answer covers the live login");
+
+    assert!(
+        live.symlink_metadata().is_err(),
+        "the answered delete removed the live file"
+    );
+}
+
+/// A log out that asked nothing refuses over an unsaved live login before it
+/// writes anything: the live file and `a`'s stored login both stay.
+#[test]
+fn a_log_out_asking_nothing_keeps_an_unsaved_live_login() {
+    let _home = HomeSandbox::new();
+    let (mut config, live) = unsaved_live_login_fixture();
+    let before = std::fs::read(&live).expect("read the live file");
+
+    let err = clear_profile_credentials(&mut config, &"a".into(), UnsavedLoginAnswer::Unasked)
+        .expect_err("nothing was asked about the unsaved login");
+
+    assert_eq!(
+        std::fs::read(&live).ok(),
+        Some(before),
+        "the live file keeps the unsaved login"
+    );
+    assert_eq!(
+        load_profile(&"a".into())
+            .expect("reload a")
+            .credentials
+            .and_then(|c| c.refresh_token().map(str::to_string)),
+        Some("rt-stored".to_string()),
+        "a keeps its stored login"
+    );
+    assert_eq!(
+        err.to_string(),
+        "~/.claude holds a login no clauth account has saved, and logging out 'a' removes it"
+    );
+}
+
+/// The log out answered for the live login removes it.
+#[test]
+fn a_log_out_answered_for_the_live_login_removes_it() {
+    let _home = HomeSandbox::new();
+    let (mut config, live) = unsaved_live_login_fixture();
+    let asked = crate::claude::live_file_fingerprint();
+
+    clear_profile_credentials(&mut config, &"a".into(), UnsavedLoginAnswer::Discard(asked))
+        .expect("the answer covers the live login");
+
+    assert!(
+        live.symlink_metadata().is_err(),
+        "the answered log out removed the live file"
+    );
+}
+
+/// A refresh-only live login has no access token to name it: an answer must
+/// name its bytes, so another refresh-only login landing while the question is
+/// open is not covered.
+#[test]
+fn a_delete_answered_for_one_refresh_only_login_keeps_another() {
+    let _home = HomeSandbox::new();
+    let (mut config, live) = unsaved_live_login_fixture();
+    crate::testutil::write_live_creds(&refresh_only_login("rt-first"));
+    let first = std::fs::read(&live).expect("read the first login");
+    let asked = crate::claude::live_file_fingerprint();
+    crate::testutil::write_live_creds(&refresh_only_login("rt-second"));
+    let before = std::fs::read(&live).expect("read the live file");
+    assert_ne!(
+        first, before,
+        "fixture control: the two logins are two different files"
+    );
+
+    let err = delete_profile_offering(
+        &mut config,
+        &"a".into(),
+        false,
+        true,
+        &rotation_guard("a"),
+        UnsavedLoginAnswer::Discard(asked),
+    )
+    .expect_err("the answer names the first login, not the one live now");
+
+    assert_eq!(
+        std::fs::read(&live).ok(),
+        Some(before),
+        "the live file keeps the second login"
+    );
+    assert!(
+        crate::profile::load_config()
+            .expect("reload")
+            .find(&"a".into())
+            .is_some(),
+        "the refused delete keeps the account"
+    );
+    assert_eq!(
+        err.to_string(),
+        "~/.claude holds a login no clauth account has saved, and deleting 'a' removes it"
+    );
+}
+
+/// Logging out an account that is not active clears nothing live, so an
+/// unsaved login in the live file does not hold it.
+#[test]
+fn a_log_out_of_an_inactive_account_leaves_an_unsaved_live_login_alone() {
+    let _home = HomeSandbox::new();
+    let (mut config, live) = unsaved_live_login_fixture();
+    let mut b = Profile::new("b".to_string(), None, None);
+    b.credentials = Some(rotating_login("rt-b", "at-b"));
+    save_profile(&b).expect("store b's login");
+    config.profiles.push(b);
+    crate::profile::save_app_state(&AppState {
+        profiles: vec!["a".into(), "b".into()],
+        active_profile: Some("a".into()),
+        ..AppState::default()
+    })
+    .expect("b joins the roster");
+    let before = std::fs::read(&live).expect("read the live file");
+
+    clear_profile_credentials(&mut config, &"b".into(), UnsavedLoginAnswer::Unasked)
+        .expect("an inactive account's log out runs without asking");
+
+    assert_eq!(
+        std::fs::read(&live).ok(),
+        Some(before),
+        "the live file is untouched"
+    );
+    assert!(
+        load_profile(&"b".into())
+            .expect("reload b")
+            .credentials
+            .is_none(),
+        "b's login is gone"
+    );
+}
+
+/// The live path's parent refuses the stat: the delete's classification read
+/// errors, so the hold refuses rather than assuming the login is saved.
+#[cfg(unix)]
+#[test]
+fn a_delete_that_cannot_classify_the_live_login_keeps_the_account() {
+    use std::os::unix::fs::PermissionsExt;
+    let _home = HomeSandbox::new();
+    let (mut config, live) = unsaved_live_login_fixture();
+    let before = std::fs::read(&live).expect("read the live file");
+    let dir = live.parent().expect("live dir").to_path_buf();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000))
+        .expect("lock the live dir");
+
+    // `--force` waives the live-session gate the unreadable job store trips,
+    // so the classification guard is the refusal this test reads.
+    let outcome = delete_profile_offering(
+        &mut config,
+        &"a".into(),
+        true,
+        true,
+        &rotation_guard("a"),
+        UnsavedLoginAnswer::Unasked,
+    );
+
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        .expect("unlock the live dir");
+    let err = outcome.expect_err("a classification read error refuses the delete");
+    assert!(
+        format!("{err:#}").contains(".credentials.json"),
+        "the refusal names the read: {err:#}"
+    );
+    assert!(
+        format!("{err:#}").contains("failed to stat .credentials.json"),
+        "the refusal is the classification's own error, not a later removal: {err:#}"
+    );
+    assert_eq!(
+        std::fs::read(&live).ok(),
+        Some(before),
+        "the live file is untouched"
+    );
+    assert!(
+        crate::profile::load_config()
+            .expect("reload")
+            .find(&"a".into())
+            .is_some(),
+        "the refused delete keeps the account"
+    );
+}
+
+/// The same read error at a log out: the guard runs before the blank, so the
+/// stored login survives.
+#[cfg(unix)]
+#[test]
+fn a_log_out_that_cannot_classify_the_live_login_keeps_the_stored_login() {
+    use std::os::unix::fs::PermissionsExt;
+    let _home = HomeSandbox::new();
+    let (mut config, live) = unsaved_live_login_fixture();
+    let before = std::fs::read(&live).expect("read the live file");
+    let dir = live.parent().expect("live dir").to_path_buf();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000))
+        .expect("lock the live dir");
+
+    let outcome = clear_profile_credentials(&mut config, &"a".into(), UnsavedLoginAnswer::Unasked);
+
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        .expect("unlock the live dir");
+    let err = outcome.expect_err("a classification read error refuses the log out");
+    assert!(
+        format!("{err:#}").contains(".credentials.json"),
+        "the refusal names the read: {err:#}"
+    );
+    assert_eq!(
+        std::fs::read(&live).ok(),
+        Some(before),
+        "the live file is untouched"
+    );
+    assert_eq!(
+        load_profile(&"a".into())
+            .expect("reload a")
+            .credentials
+            .and_then(|c| c.refresh_token().map(str::to_string)),
+        Some("rt-stored".to_string()),
+        "the refused log out keeps a's stored login"
+    );
+}
+
+/// A live login with no access token: no store holds it, and only its bytes
+/// name it.
+fn refresh_only_login(refresh: &str) -> crate::profile::ClaudeCredentials {
+    crate::profile::ClaudeCredentials {
+        claude_ai_oauth: Some(crate::profile::OAuthToken {
+            access_token: String::new(),
+            refresh_token: Some(refresh.to_string()),
+            expires_at: None,
+            scopes: None,
+            subscription_type: None,
+            ..crate::profile::OAuthToken::default_extra()
+        }),
+    }
+}
+
+/// A hold that cannot read the live login never removes it, answered or not:
+/// the read error is the refusal.
+#[test]
+fn an_unreadable_live_login_is_never_removed() {
+    for answer in [
+        UnsavedLoginAnswer::Unasked,
+        UnsavedLoginAnswer::Discard(Some(7)),
+    ] {
+        let err = live_login_may_go(
+            Err(anyhow::anyhow!("failed to stat .credentials.json")),
+            Some(7),
+            answer,
+        )
+        .expect_err("a read error refuses");
+        assert_eq!(err.to_string(), "failed to stat .credentials.json");
+    }
 }
