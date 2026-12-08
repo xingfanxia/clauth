@@ -4333,4 +4333,19 @@ overwrite); `clauth start` keeps a member's own models over a torn
 `base-env.json`. Deleting `keep_unset_models = true` from the live
 `profiles.toml` after this deploy changes nothing (step 7).
 
-Deploy: (lead fills in)
+Deploy: 2026-12-08 17:44 +0800, main `0b2dfcd5`, built with symbols
+(`target-sym`), `rm` + `cp` + `kickstart -k` of `com.clauth.daemon` and
+`com.clauth.proxy`. Rollback kit `~/clauth-ups28-rollback-20261208-174411`
+(previous binary, config copies, no credentials). Observed after the
+restart: daemon and proxy up on the new binary (matching sha256),
+status.json schema 2 with `last_error` null; the key set is the pre-deploy
+one (`last_switch` is null until the next real switch); `profiles.toml`,
+`codex-profiles.toml`, `base-env.json`, `settings-retention.json` and
+`~/.claude/settings.json` byte-identical; `clauth doctor` 9 checks, 0
+failing. The UPS-27 build ran two real auto-switches on 2026-12-03
+(ax-cl → ax-main 06:07Z, back 17:01Z) and the operator's `model` and
+`CLAUDE_CODE_SUBAGENT_MODEL` were still in place afterwards, so the inert
+`keep_unset_models = true` line was deleted from the live `profiles.toml`
+after this deploy (the kit holds the file with it); the daemon reloaded the
+config with the chain and thresholds unchanged. Not yet seen live: a queued
+no-op switch on this build (the fix is shown by the tests above).
