@@ -16,8 +16,11 @@ time and invalidates every hash `.agent/PROGRESS.md` and memory cite.
 1. `git fetch upstream && git log --oneline $(git merge-base main upstream/mommy)..upstream/mommy`
    — read the delta first; know what's landing.
 2. Branch: `git checkout -b sync/upstream-<date>`; merge: `git merge upstream/mommy`.
-3. Resolve by the principles below. `cargo test` + `cargo clippy --all-targets`
-   + `cargo fmt --check` must be green before the merge commit concludes.
+3. Resolve by the principles below. `cargo nextest run --locked --all-targets
+   --all-features` (never plain `cargo test`: same tests, several times
+   slower), `cargo clippy --locked --all-targets --all-features -- -D warnings`
+   with CI's toolchain (`stable`) and `cargo fmt --all -- --check` must be
+   green, debug and `--release`, before the sync is handed off.
 4. Fast-forward `main` to the sync branch, deploy (daemon + proxy restart),
    push. PR #51 picks the merge up automatically.
 5. Ledger the sync in `.agent/PROGRESS.md` (UPS-N) and update the fork-delta
@@ -111,7 +114,16 @@ time and invalidates every hash `.agent/PROGRESS.md` and memory cite.
   ticket. The drain takes upstream's `stored_login` drop/defer, the macOS
   bare-item settle (`defer_switch_quietly`) and the `Stopping` requeue on the
   fork's per-harness loop; the give-up lives at the backoff gate (upstream's
-  shape), keyed on the entry's own `retry_until`. SCW-1/SCW-2, RLS-1 and the
+  shape), keyed on the entry's own `retry_until`. Since UPS-28 the loop also
+  takes upstream's no-op switch (`568e6f69`): the outgoing active is read off
+  disk (`mirror_active_on_disk`), and a switch onto the account already active
+  whose live slot serves no other account's stored login is `gated: false`
+  (no bare-item settle, no AUTH-1 refresh; the hold re-checks and answers
+  `GateNeeded`, re-queued quietly). Such a no-op is routine: the scan on the
+  scheduler thread re-queues a target while the main loop's drain, which
+  took the queue first, is still landing it (2026-12-03 in daemon.log: an
+  auto-switch, then `switched to` the same account one tick later).
+  SCW-1/SCW-2, RLS-1 and the
   recovery-scan gating the fork carried are upstream's now (verified in the
   UPS-19 audit); the hard-cap rule above still applies to every new site.
 - **Daemon surface**: status.json fork fields (`forecast` — since UPS-23
@@ -137,7 +149,13 @@ time and invalidates every hash `.agent/PROGRESS.md` and memory cite.
   `switch_off_log_line` off `SwitchOutcome::left`, and the fork's RESCUE-2
   discard arm (`actions::switch_profile_discard_locked`) returns that
   outcome and runs upstream's `refuse_live_apply_before_credentials` like
-  the closure it copies.
+  the closure it copies. Since UPS-28 `last_switch` is written only when the
+  account moved (claude: the hold's `outcome.left` is not the target, and
+  `from` is that `left`; codex: the active read before the switch is not the
+  target), so a no-op switch never replaces the record ccsbar notifies from.
+  Tests: `a_second_queued_switch_onto_the_new_active_keeps_last_switch_and_refreshes_nothing`,
+  `a_user_tap_on_the_active_row_keeps_the_auto_switch_record`,
+  `a_codex_switch_onto_the_active_codex_account_keeps_last_switch`.
 - **Claude-side**: the identity anchor's EMAIL half (`account_email.json`)
   beside upstream's uuid anchor. Since UPS-21 the uuid side is upstream's
   `AnchorAction` model whole (a login install drops the anchor in-hold, a
@@ -168,7 +186,13 @@ time and invalidates every hash `.agent/PROGRESS.md` and memory cite.
   profile already holds (`main.rs` browser snapshot; upstream's
   `capture_owner` covers `clauth capture` only); CAP-1/CAP-2 duplicate-login
   warnings in the daemon tick; RESCUE-1
-  dead-live-login reclaim (RESCUE-2's `actions::switch_profile_discard_locked`
+  dead-live-login reclaim (`tick.rs` `reclaim_live_slot`, which since UPS-28
+  enters upstream's unattended Keychain permit,
+  `BareItemPlacement::enter(None).replacing_unread()`: upstream `9f2aa83f`
+  makes a write over a bare item clauth could not read refuse unless a
+  person answers, and gave the permit only to its own daemon writers; test
+  `the_daemons_live_slot_reclaim_writes_over_an_unread_item`; RESCUE-2's
+  `actions::switch_profile_discard_locked`
   is upstream's `switch_profile_discard_gated` closure with the gate run), CLA-SPLIT hardening on top of merged #53
   (genuinely-long-lived engagement gate, force-snapshot guard), auth-broken
   quarantine surfaces, the `--new` login guard (lost in the UPS-17 merge,

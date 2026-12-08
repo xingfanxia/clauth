@@ -4191,3 +4191,146 @@ has (it also keeps a binary-only rollback safe). `ax-backup` already read
 tier `Free` with no windows before the deploy (its reset read answers 403):
 a plan state, not a sync effect. Upstream PRs #180, #187 and #188 all
 merged (2026-11-30, 11-18, 11-17); the fork has no open upstream PR.
+
+## UPS-28 — upstream sync 2026-12-08 (17 commits, mommy `5e35b8f8`, fork `d838d6a5`)
+
+Landed: the Keychain/login questions (`f9acccf3`, `9f2aa83f`, `02d72e44`,
+`4723ec97`, `0c12fcfc`, `4c4781fe`, `8fde93f3`): a first capture over an
+existing Keychain login; a write over a bare item clauth could not read
+replaces or deletes it only when clauth's write record proves it unchanged or
+a person answers `replace` (a terminal asks, no terminal refuses); delete and
+log out ask before they drop an unsaved live login (`UnsavedLoginAnswer`); the
+TUI's startup wrap-off keeps an unsaved login. Upstream's unattended writers
+(switch and switch-off drains, boot relink, rotation mirror) carry an
+unconditional permit (`BareItemPlacement::enter(None).replacing_unread()`).
+A queued switch onto the account already active skips the bare-item settle
+and the AUTH-1 refresh and logs nothing (`568e6f69`). A torn base-env record
+no longer drops a member's own models from `clauth start`'s demand (`0ee7bbf7`,
+`533f225f`). One herdr pane-tag watcher per pane, ended promptly on a signal
+(`2f7bdaa4`, `f686d12a`, `cce64549`). serde_json 1.0.157, pin-project-lite
+0.2.19.
+
+Conflicts (4 files); the merge commit body lists each. The ones a future sync
+must know:
+- `src/daemon/tick.rs`: `568e6f69` re-expressed on the fork's per-harness loop
+  (`attempt_switch_winner`): outgoing read off disk (`mirror_active_on_disk`),
+  `gated` wraps the macOS settle (`switch_settle_writer` + `enter_for`) and the
+  AUTH-1 gate, the hold takes `gated`, an ungated `GateNeeded` re-queues
+  quietly. Kept: RESCUE-2 user/scheduler split and discard arm (always gated),
+  `entry_runs_here`, the user tap's ticket-free spend, `set_last_error`,
+  per-harness backoff.
+- `tests/inline/daemon_mod.rs`: both diff algorithms misaligned upstream's
+  suite against the fork's layout; the file is the fork's with upstream's
+  `df7abbfa..5e35b8f8` diff applied hunk by hunk (function set = fork ∪
+  upstream, checked). Three lookalike one-line hunks (`UnsavedLoginAnswer`
+  on `delete_profile`) landed one site twice and missed one; the compile
+  caught it.
+- `tests/inline/actions.rs`: the credential-link site table names the fork's
+  `mirror_active_on_disk` call under `attempt_switch_winner`.
+- `src/daemon/mod.rs`: both sides' additions (`FollowState` helpers,
+  `relink_active_at_boot`).
+
+The 2026-12-03 double switch (daemon.log 17:01:52 `auto-switched to 'ax-cl'
+from 'ax-main'`, 17:01:53 `reloaded config`, `switched to 'ax-cl'`; then
+status.json `last_switch` = ax-cl → ax-cl, scheduler): the second entry is
+upstream's scheduler, not the fork queue. `scan_auto_switch_leased` runs on
+the `clauth-tick` thread every second and skips only while a Claude entry is
+queued; the main loop's drain empties the queue (`mem::take`) before it
+settles, gates and switches, so a scan in that window sees nothing queued and
+a config snapshot still naming ax-main, and queues ax-cl again. The next
+tick's drain found ax-cl active: the fork build printed its no-op line
+(`switched to`, the `None` arm) and wrote `last_switch` unconditionally with
+`from` = the in-memory active (ax-cl). On that build the no-op ran the macOS
+bare-item settle (Keychain reads) and the AUTH-1 gate; the gate refreshes only
+inside `AUTH_GATE_GRACE_MS` (5 min) of expiry and the same account had passed
+it one second earlier, so a token POST is very unlikely (not proven by the
+log, which has no line either way). After the merge the no-op is ungated (no
+settle, no refresh, no line), and the fork writes `last_switch` only when the
+account moved (`from` = the hold's `outcome.left`; codex arm: the pre-read
+active is not the target). The race itself stays (upstream's shape).
+
+Fork follow-ups: `ab917d72` (the pins: the replayed double switch with the
+stored pair spent in between sends no token request, marks no dead login,
+logs nothing and keeps `last_switch`; a user tap on the active row keeps an
+auto-switch's record; the codex twin. Red under the pre-merge drain: three
+`last_switch` asserts, and `/v1/oauth/token` sent when `gated` is forced),
+`e195201f` (RESCUE-1 permit, below).
+
+Daemon prompts: no new question can reach a daemon path. The questions exist
+only on CLI (`IsTerminal`) and TUI routes; no daemon, socket, REST or MCP
+path calls delete or log out. What did change unattended behavior is
+`9f2aa83f`'s refusal: a daemon writer without the permit now refuses a write
+over an unreadable bare item. Upstream's own legs hold the permit; the fork's
+`reclaim_live_slot` (RESCUE-1 and the dead-live-login rescue) did not, so it
+would have logged `failed to reclaim the live slot ... run the command again
+from a terminal to choose` and left the dead live login in place. Fixed in
+`e195201f` (the same permit), pinned by
+`the_daemons_live_slot_reclaim_writes_over_an_unread_item` (red without it).
+The follow arm writes state and the store only, never the item.
+
+Inventory audit (`git diff df7abbfa upstream/mommy` per line):
+- Codex routing / forced poll / kill switch / `codex_daemon` / `PROXY_AGENT`
+  / `migrate-codex`: `socket.rs`, `codex_proxy/`, `codex_daemon.rs`,
+  `oauth.rs`, `scheduler.rs` untouched upstream. `runtime.rs` changes are the
+  Keychain-unread work (session seed arm, gc recheck); no new `wham` read.
+- Scheduler queue: `drain_pending_switch` rewritten upstream (`568e6f69`),
+  resolved above; `entry_runs_here` and the per-harness loop unchanged.
+- Daemon surface: `status_json.rs`, `types.rs`, `tick_timing.rs`,
+  `fallback_config.rs`, `doctor`, `tokens_snapshot.rs` untouched; the golden
+  wire test unchanged by both sides; `last_switch` content rule above.
+- Claude-side: `profile_cache.rs`, `oauth_login.rs` untouched; `main.rs`
+  (`cmd_login`, `run_oauth`, `cmd_capture`, `reauth_profile`) changed around
+  CAP-3 and the `--new` guard, both present. Marker counts main → head equal
+  for `drop_account_anchor` (5), RESCUE-1 (7), RESCUE-2 (14), CLA-SPLIT (26),
+  CAP-1/2/3, `as_new`, `session_feed`, `land_live_settings`, `fork_build`,
+  `FORK_BUILD`, `codex_usage_poll`, `entry_runs_here`, `auth_broken`.
+  `account_email` 8 → 17 is upstream's own `cached_account_email` (reads
+  `PlanInfo.email`, not the fork's `account_email.json`).
+- `session_feed` arms: `profile.rs` untouched upstream.
+- Settings 0600: `land_live_settings` unchanged; upstream's `build_settings`
+  change is a test hook, `0ee7bbf7` touches the read-only demand only.
+- Updater / re-exec: `update.rs` untouched; `ReexecWatch::observe` unchanged.
+- Hard-cap sweep: the same 10 hits, text unchanged; `fallback.rs` changes are
+  `#[expect]` attributes and the startup wrap-off's unsaved-login hold.
+
+Gates (rustc/clippy 1.100.1 = CI's `stable`, still current per `rustup
+check`; nextest 0.9.151; logs in `scratch/logs/ups-28/`), final code commit
+`e195201f`: fmt clean; `clippy --locked --all-targets --all-features -D
+warnings` clean, debug and `--release` (the only output is Cargo's manifest
+note on `package.homepage`, upstream's own, which `-D warnings` does not
+cover). Debug leg 14087 run, 14087 passed, 16 skipped; release leg 14079 run,
+14079 passed, 16 skipped. No failures, no retries, no load flakes.
+
+Step 7 (debug test build in a `HomeSandbox`; the shipped binary reads the real
+Keychain, so nothing ran it): copies of `profiles.toml`, `codex-profiles.toml`,
+11 `config.toml` (3 roster, 5 codex, `ax`, `ax-code-bk`, `p`), `base-env.json`,
+`settings-retention.json` and `~/.claude/settings.json`; no credential, token
+or sidecar file. A load of every file, a no-op `update_app_state`, a no-op
+`CodexState::update` and a moved-and-restored `fallback_threshold` on each of
+the 3 roster configs: every file byte-identical except the 3 roster
+`config.toml`, which differ only in `95` → `95.0` (the restore's float
+spelling, as in UPS-25/26/27); all reload. Then synthetic logins for ax-cl,
+ax-main, ax-backup and five switches ax-cl → ax-main → ax-cl → ax-backup →
+ax-main → ax-cl: every step moved and kept `model = "fable"`,
+`CLAUDE_CODE_SUBAGENT_MODEL = "claude-opus-5-5"`,
+`CLAUDE_CODE_SUBAGENT_MODEL_FORCE = "1"`, the top-level and `env` key sets;
+afterwards `profiles.toml`, `base-env.json` and every `config.toml`
+byte-identical, `settings.json` equal as JSON with the same key order,
+indentation and mode 0600, the one byte difference being its trailing
+newline (the settings writer's existing serialization; upstream's
+`build_settings` change in this delta is a test hook). The same run with
+`keep_unset_models = true` deleted from the copied `profiles.toml`: identical
+results, the line stays absent. The ad-hoc test is not committed.
+
+Open for the deploy: no migration, no deploy-time step, no new on-disk state
+or status.json key. Behavior changes that need no action: a queued switch
+onto the active account no longer touches the Keychain or refreshes and logs
+no `switched to` line, and `last_switch` keeps the last real move (ccsbar's
+notifications unchanged in kind, never mislabelled by a no-op); CLI and TUI
+now ask before a capture, delete or log out drops an unsaved or unreadable
+Keychain login (a script with no terminal gets a refusal where it used to
+overwrite); `clauth start` keeps a member's own models over a torn
+`base-env.json`. Deleting `keep_unset_models = true` from the live
+`profiles.toml` after this deploy changes nothing (step 7).
+
+Deploy: (lead fills in)
