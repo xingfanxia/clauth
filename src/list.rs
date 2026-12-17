@@ -26,6 +26,8 @@ use crate::profile::{AppConfig, load_config};
 use crate::profile_json::Window;
 use crate::usage::render_plan_date;
 
+const EMPTY: &str = "no accounts yet. add one with `clauth login <name>`.\n";
+
 /// `clauth list [--all|--disabled]` — print the account table. `include_disabled`
 /// mirrors `build_profile_entries`'s flag: disabled profiles are hidden by
 /// default (the active profile is always kept, disabled or not). A codex
@@ -39,7 +41,15 @@ pub(crate) fn run(include_disabled: bool) -> Result<()> {
         include_disabled,
         &crate::claude_jobs::job_trees(),
     );
-    out!("{}", render_table(&config, &entries));
+    let agy = crate::agy::list_section()?;
+    let table = render_table(&config, &entries);
+    if agy.is_empty() {
+        out!("{}", table);
+    } else if table == EMPTY {
+        out!("{}", agy);
+    } else {
+        out!("{}\n{}", table, agy);
+    }
     Ok(())
 }
 
@@ -235,7 +245,7 @@ fn render_table(config: &AppConfig, entries: &[ProfileEntry]) -> String {
         true,
     );
     if entries.is_empty() && codex_entries.is_empty() {
-        return "no accounts yet. add one with `clauth login <name>`.\n".to_string();
+        return EMPTY.to_string();
     }
 
     // One clock read for the whole table, so no two rows judge a plan end

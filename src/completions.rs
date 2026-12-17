@@ -15,7 +15,15 @@ const BASH_TEMPLATE: &str = r#"_clauth() {
         local profiles codex
         profiles=$(clauth __complete 2>/dev/null)
         codex=$(clauth __complete --codex 2>/dev/null)
-        COMPREPLY=( $(compgen -W "${profiles} ${codex} start login capture delete rename disable enable limit-reset rolling-token static-token which list jobs switch sessions resume info daemon devices status mcp herdr rex proxy presets completions --theme fallback doctor migrate-codex codex-proxy" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "${profiles} ${codex} start login capture delete rename disable enable limit-reset rolling-token static-token which list jobs switch sessions resume info daemon devices status mcp herdr rex proxy presets completions --theme fallback doctor migrate-codex codex-proxy agy gemini" -- "${cur}") )
+    elif [ "$COMP_CWORD" -eq 2 ] && { [ "$prev" = "agy" ] || [ "$prev" = "gemini" ]; }; then
+        COMPREPLY=( $(compgen -W "login logout list switch start status usage" -- "${cur}") )
+    elif { [ "${COMP_WORDS[1]}" = "agy" ] || [ "${COMP_WORDS[1]}" = "gemini" ]; } && [ "${COMP_WORDS[2]}" = "login" ]; then
+        COMPREPLY=( $(compgen -W "--new --no-browser" -- "${cur}") )
+    elif { [ "${COMP_WORDS[1]}" = "agy" ] || [ "${COMP_WORDS[1]}" = "gemini" ]; } && { [ "${COMP_WORDS[2]}" = "list" ] || [ "${COMP_WORDS[2]}" = "usage" ]; }; then
+        COMPREPLY=( $(compgen -W "--json" -- "${cur}") )
+    elif { [ "${COMP_WORDS[1]}" = "agy" ] || [ "${COMP_WORDS[1]}" = "gemini" ]; } && [ "${COMP_WORDS[2]}" = "start" ]; then
+        COMPREPLY=( $(compgen -W "--profile" -- "${cur}") )
     elif [ "$prev" = "--theme" ]; then
         COMPREPLY=( $(compgen -W "full compatible" -- "${cur}") )
     elif [ "${COMP_WORDS[1]}" = "login" ] && [ "${cur:0:2}" = "--" ]; then
@@ -169,6 +177,8 @@ _clauth() {
             'devices[pair, list, grant sessions to, and revoke the devices that may call the REST API]' \
             'status[print the usage / auto-switch snapshot as JSON]' \
             'fallback[edit the auto-switch chain and its thresholds]' \
+            'agy[manage Gemini accounts and launch Antigravity]' \
+            'gemini[alias for agy]' \
             'codex-proxy[run the codex injection proxy for in-session codex fallback]' \
             'doctor[check the local install: daemon, proxy, plugin, permissions]' \
             'migrate-codex[move codex profiles onto the two-file layout (one-time)]' \
@@ -179,6 +189,14 @@ _clauth() {
             'presets[built-in preset maintenance]' \
             'completions[emit shell completion script]'
         _values 'option' '--theme[force a color depth instead of auto-detecting]'
+    elif (( CURRENT == 3 )) && [[ "${words[2]}" == (agy|gemini) ]]; then
+        _values 'subcommand' login logout list switch start status usage
+    elif [[ "${words[2]}" == (agy|gemini) && "${words[3]}" == login ]]; then
+        _values 'flag' '--new' '--no-browser'
+    elif [[ "${words[2]}" == (agy|gemini) && "${words[3]}" == (list|usage) ]]; then
+        _values 'flag' '--json'
+    elif [[ "${words[2]}" == (agy|gemini) && "${words[3]}" == start ]]; then
+        _values 'flag' '--profile'
     elif (( CURRENT >= 3 )) && [[ "${words[CURRENT-1]}" == "--theme" ]]; then
         _values 'tier' 'full[24-bit truecolor]' 'compatible[xterm-256 palette, safe on every terminal]'
     elif (( CURRENT == 3 )) && [[ "${words[2]}" == (start|login|capture|delete|rename|disable|enable|rolling-token|static-token) ]]; then
@@ -391,6 +409,11 @@ complete -c clauth -f -n __fish_is_first_token -a daemon -d "Run the headless sc
 complete -c clauth -f -n __fish_is_first_token -a devices -d "Pair, list, grant sessions to, and revoke the devices that may call the REST API"
 complete -c clauth -f -n __fish_is_first_token -a status -d "Print the usage / auto-switch snapshot as JSON"
 complete -c clauth -f -n __fish_is_first_token -a fallback -d "Edit the auto-switch chain and its thresholds"
+complete -c clauth -f -n __fish_is_first_token -a "agy gemini" -d "Manage Gemini accounts and launch Antigravity"
+complete -c clauth -f -n "__fish_seen_subcommand_from agy gemini; and test (count (commandline -opc)) -eq 2" -a "login logout list switch start status usage"
+complete -c clauth -f -n "__fish_seen_subcommand_from agy gemini; and __fish_seen_subcommand_from login" -a "--new --no-browser"
+complete -c clauth -f -n "__fish_seen_subcommand_from agy gemini; and __fish_seen_subcommand_from list usage" -a --json
+complete -c clauth -f -n "__fish_seen_subcommand_from agy gemini; and __fish_seen_subcommand_from start" -a --profile
 complete -c clauth -f -n __fish_is_first_token -a codex-proxy -d "Run the codex injection proxy for in-session codex fallback"
 complete -c clauth -f -n __fish_is_first_token -a doctor -d "Check the local install: daemon, proxy, plugin, permissions"
 complete -c clauth -f -n __fish_is_first_token -a migrate-codex -d "Move codex profiles onto the two-file layout (one-time)"
@@ -508,6 +531,7 @@ const ZSH_LOGIN_DESCS: &[(&str, &str)] = &[
         "--setup-token",
         "capture a claude setup-token mint as a long-lived login",
     ),
+    ("--agy", "sign in to Gemini with agy"),
     ("--codex", "create or re-authenticate a codex profile"),
     (
         "--browser",
@@ -525,6 +549,7 @@ const FISH_LOGIN_DESCS: &[(&str, &str)] = &[
         "--setup-token",
         "Capture a claude setup-token mint as a long-lived login",
     ),
+    ("--agy", "Sign in to Gemini with agy"),
     ("--codex", "Create or re-authenticate a codex profile"),
     (
         "--browser",

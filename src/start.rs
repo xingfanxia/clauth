@@ -1754,7 +1754,7 @@ fn forward_signal_or_warn(child: &std::process::Child, signal: i32) {
     if let Err(e) = forward_signal(child, signal)
         && e.raw_os_error() != Some(libc::ESRCH)
     {
-        logline!("clauth: failed to forward signal to claude: {e}");
+        logline!("clauth: failed to forward signal to child: {e}");
     }
 }
 
@@ -2025,12 +2025,27 @@ pub(crate) fn run_codex(
     // with the codex child still RUNNING, and a rotation then reads the
     // account as idle while a live session holds its chain, which is the
     // precise burn the marker exists to prevent.
+    let code = run_supervised(
+        &mut command,
+        "failed to launch codex. Is the `codex` CLI installed and on PATH?",
+    )?;
+    drop(runtime);
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+/// Keep the caller's runtime or account lock until the child exits, even
+/// when a GUI cancels a login by sending SIGTERM to clauth alone.
+pub(crate) fn run_supervised(
+    command: &mut std::process::Command,
+    missing: &'static str,
+) -> Result<i32> {
     #[cfg(unix)]
     let signal_watcher = SignalWatcher::new()?;
 
-    let mut child = command.spawn().with_context(|| {
-        "failed to launch codex. Is the `codex` CLI installed and on PATH?".to_string()
-    })?;
+    let mut child = command.spawn().context(missing)?;
 
     #[cfg(unix)]
     let outcome = wait_for_child(&mut child, signal_watcher.receiver())?;
@@ -2042,14 +2057,7 @@ pub(crate) fn run_codex(
         signal: None,
     };
 
-    // Teardown before the exit so the carry-backs and marker release run.
-    drop(runtime);
-
-    let code = status_code(outcome.status, outcome.signal);
-    if code != 0 {
-        std::process::exit(code);
-    }
-    Ok(())
+    Ok(status_code(outcome.status, outcome.signal))
 }
 
 #[cfg(test)]

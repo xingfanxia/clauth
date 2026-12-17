@@ -996,7 +996,7 @@ fn asset_name() -> Option<&'static str> {
     }
 }
 
-fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
+pub(crate) fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
     let v = v.trim_start_matches('v');
     let mut it = v.splitn(3, '.');
     Some((

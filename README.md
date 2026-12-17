@@ -77,6 +77,38 @@ Everything above is upstream clauth. This fork ([`xingfanxia/clauth`](https://gi
 - **Fork-only `status.json` fields.** `harness`, `account_email`, the codex fields, the daemon's next-move `forecast`, `burn_aware` and the rest of the additive set are specified in [docs/ccsbar/DESIGN.md](docs/ccsbar/DESIGN.md), the contract the menu-bar clients ([ccsbar](https://github.com/xingfanxia/ccsbar), Pulse) read.
 - **No self-update.** The upstream updater is compiled out (`FORK_BUILD` in `src/update.rs`), so the signed self-updates above do not apply here: rebuild from source to upgrade. See [Install](#install).
 
+## Gemini with Antigravity CLI
+
+`clauth agy` launches the currently selected [Antigravity CLI](https://antigravity.google/docs/cli) account. The initial selection, `default`, uses your existing `agy` login and settings. If you need to sign in there, run `agy login`. The alias `clauth gemini` also runs Antigravity CLI.
+
+```sh
+clauth agy usage                    # check the selected account
+clauth login work --agy --new       # sign in to a separate account in the browser
+clauth agy list                     # * marks the selection
+clauth agy usage work               # inspect without switching
+clauth switch agy:work              # select work for future clauth agy sessions
+clauth agy                          # launch work
+clauth start agy:default -p "hi"    # use default once
+clauth agy switch default           # return to your usual login
+clauth agy logout work              # sign out, keeping settings and conversations
+```
+
+For an SSH session, use `clauth agy login work --no-browser`. Check a login with
+`clauth agy status work`. To sign back in after logout, omit `--new`.
+Profile names are case-insensitive and shown in lowercase. The `agy:` prefix
+keeps names separate from Claude and Codex. Switching leaves running sessions
+and plain `agy` alone. The daemon does not rotate Gemini accounts.
+
+Named profiles require `agy` 1.5.32 or later. Each gets a private home under
+`~/.clauth/agy/homes/<name>` for agy's own file-based credentials, settings
+and history. Treat these directories as sensitive. Tools launched inside a
+named session inherit that HOME, so they may need their own settings.
+clauth delegates sign-in and token refresh to agy.
+
+In [ccsbar](https://github.com/xingfanxia/ccsbar), open **Gemini** to see
+the selected account, inspect each model group's remaining quota, add an
+account or switch. The page works without the daemon.
+
 ## How it works
 
 Claude Code stores its session in `~/.claude/.credentials.json` (OAuth tokens) and the `env` block of `~/.claude/settings.json` (base URL, API key). clauth keeps a per-profile snapshot of both. A switch swaps those two in place and leaves the rest of `~/.claude/` untouched. `clauth start` takes a different route: it launches `claude` against a temporary `~/.claude` mirror, so several accounts run at once.

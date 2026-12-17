@@ -86,6 +86,24 @@ Account / Settings / Quit) as **native `NSMenuItem`s** with SF Symbols +
 
 ## 3. Data & IPC contract
 
+### Gemini (Antigravity CLI)
+
+The Gemini tab is independent of the daemon. Its CLI calls work even when
+`status.json` is absent. Gemini never enters either fallback chain.
+
+| Command | Result |
+|---|---|
+| `clauth agy list --json` | `{"active":"default","profiles":["default","work"]}`. The native slot always exists. Listing is local and makes no claim about login validity. |
+| `clauth agy usage work --json` | `{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.8,"reset_time":"2026-12-17T21:41:57Z"}]}]}`. Preserve every group and window. Fractions run from 0 to 1, and reset time is optional. |
+| `clauth login work --agy --new` | Browser sign-in. A new profile appears after agy confirms the login. Selection stays unchanged. |
+| `clauth agy switch work` | Select the profile for future `clauth agy` launches. Re-read the list to confirm the selection. |
+
+Inspecting a profile requests only that profile's usage. Drop late replies
+when inspection moves. A failed probe means quota is unavailable. The panel
+never reads credentials or interprets an unavailable reading as zero.
+
+### Claude and Codex
+
 **The core gap: nothing refreshes usage from the network unless the TUI is open.**
 clauth's `usage_cache.json` is written only by the scheduler's `apply_outcome`,
 which runs only inside the TUI; `fetch_status`, "armed", and next-refresh live in

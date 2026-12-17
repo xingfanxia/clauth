@@ -1,4 +1,5 @@
 mod actions;
+mod agy;
 mod alibaba_login;
 mod bell;
 mod canonical;
@@ -365,6 +366,7 @@ fn dispatch(cli: Cli) -> Result<()> {
     }
 
     match command {
+        Command::Agy { cmd } => agy::run(cmd),
         Command::Start(a) => cmd_start(
             &a.target(),
             &a.passthrough(),
@@ -987,6 +989,16 @@ fn cmd_start(
     follows_chain: bool,
     explain_only: bool,
 ) -> Result<()> {
+    if let cli::StartTarget::Named(raw) = target
+        && let Some(name) = raw.strip_prefix("agy:")
+    {
+        if follows_chain || isolation == Isolation::Isolated {
+            return Err(usage_error(
+                "agy profiles do not support --with-fallback or --isolated",
+            ));
+        }
+        return agy::start(Some(name), rest, explain_only);
+    }
     platform::init();
     runtime::gc_stale_runtimes();
     let config = load_config()?;
@@ -1716,6 +1728,9 @@ fn refuse_new_over_existing(args: &LoginArgs) -> Result<()> {
 /// ([`actions::refuse_relogin_off_proxy`]).
 /// Tokens are never printed — only a sha256 prefix.
 fn cmd_login(args: LoginArgs) -> Result<()> {
+    if args.agy {
+        return agy::login(&args.profile, args.new_only, false);
+    }
     platform::init();
     refuse_new_over_existing(&args)?;
     if args.codex {
@@ -3806,6 +3821,9 @@ fn cmd_enable(name: &str) -> Result<()> {
 }
 
 fn cmd_switch(name: &str) -> Result<()> {
+    if let Some(name) = name.strip_prefix("agy:") {
+        return agy::switch(name);
+    }
     platform::init();
     let config = load_config()?;
     let Some(canonical) = config.canonical_name(name) else {

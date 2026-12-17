@@ -1365,6 +1365,7 @@ fn proxy_login(name: &str, model: Option<&str>) -> LoginArgs {
         api_key: None,
         setup_token: false,
         codex: false,
+        agy: false,
         browser: false,
         proxy: Some("stub".to_string()),
         yes: false,

@@ -25,7 +25,7 @@ pub(crate) const DEFAULT_LISTEN: &str = "0.0.0.0:8443";
 #[command(
     name = "clauth",
     version,
-    about = "launcher and account manager for claude code",
+    about = "launcher and account manager for Claude Code, Codex and Gemini (agy)",
     after_help = "With no command, clauth launches the TUI; `clauth <profile>` switches to that account and exits \
                   (deprecated, use `clauth switch <name>`). \
                   The color depth can also be pinned in ~/.clauth/profiles.toml with `theme = \"full\"`."
@@ -72,7 +72,17 @@ pub(crate) enum ThemeArg {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum Command {
-    /// Launch claude under a profile, in a per-profile CLAUDE_CONFIG_DIR
+    /// Manage Gemini accounts and launch the Antigravity CLI (agy)
+    ///
+    /// With no subcommand, launch the selected account. The initial selection
+    /// is default (your normal agy login). Named accounts use private homes.
+    #[command(visible_alias = "gemini")]
+    Agy {
+        #[command(subcommand)]
+        cmd: Option<crate::agy::Action>,
+    },
+
+    /// Launch Claude Code, Codex, or Gemini (agy:<name>) under a profile
     ///
     /// Args clauth does not recognize go to `claude` untouched, leading hyphens
     /// included, so `clauth start acme -p "hi"` reaches claude with its own
@@ -809,6 +819,9 @@ pub(crate) struct LoginArgs {
     /// on the next switch and touches nothing else about the profile.
     #[arg(long, conflicts_with_all = ["base_url", "api_key"])]
     pub(crate) setup_token: bool,
+    /// Sign in to Gemini with agy in a private home. Use agy:<name> to start or switch.
+    #[arg(long, visible_alias = "gemini", conflicts_with_all = ["base_url", "api_key", "setup_token", "model", "proxy", "codex", "browser"])]
+    pub(crate) agy: bool,
     /// Create (or re-authenticate) a CODEX profile instead, by adopting the
     /// operator's own `codex login` out of ~/.codex/auth.json. The flag picks
     /// which state file the profile lives in and appears only on this verb.
@@ -851,6 +864,7 @@ pub(crate) const LOGIN_FLAGS: &[&str] = &[
     "--api-key",
     "--setup-token",
     "--codex",
+    "--agy",
     "--browser",
     "--proxy",
     "--yes",
