@@ -23,7 +23,9 @@ pub(crate) struct TickWaker {
 impl TickWaker {
     /// Signal the loop to tick now. Cheap and thread-safe. A poisoned lock is
     /// recovered rather than panicked — a dropped signal costs at most one tick of
-    /// latency (the `wait` timeout still fires).
+    /// latency (the `wait` timeout still fires). Outside tests the only caller is
+    /// the unix-only control socket.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn wake(&self) {
         let mut woken = self.woken.lock().unwrap_or_else(PoisonError::into_inner);
         *woken = true;

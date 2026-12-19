@@ -47,6 +47,8 @@ pub(crate) use scheduler::CLAUTH_TEST_RUN_SCHEDULER;
 pub(crate) use fetch::{
     AccountIdentity, IdentityProbe, fetch_account_identity, probe_account_identity,
 };
+// `enqueue_pending_switch`'s only caller is the control socket, which is unix-only.
+#[cfg_attr(not(unix), allow(unused_imports))]
 pub(crate) use scheduler::{
     Origin, PendingSwitchEntry, enqueue_pending_switch, select_switch_winner,
     select_switch_winner_for,

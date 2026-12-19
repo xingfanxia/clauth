@@ -2409,6 +2409,7 @@ fn first_login_adopt_drops_a_stale_anchor_pair() {
 
 // ── RESCUE-2c: write_live_oauth_pair's in-lock supersede guards ───────────────
 
+#[cfg(unix)]
 fn rotated_pair() -> crate::oauth::TokenResponse {
     crate::oauth::TokenResponse {
         access_token: "at-rotated".to_string(),

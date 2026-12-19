@@ -9,6 +9,8 @@ use crate::fallback_config::MoveDir;
 /// apply on its next tick — mirrors how `switch` enqueues into `pending_switch`
 /// so *all* config mutation stays on the daemon's main thread. Names are already
 /// resolved to canonical form by the socket before enqueueing.
+// Only the control socket builds these, and it is unix-only.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ConfigOp {
     FallbackAdd(String),
