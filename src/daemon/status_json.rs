@@ -501,20 +501,32 @@ pub(crate) struct ProfileEntry {
     /// required: an older daemon's body lacks it.
     #[serde(default)]
     pub(crate) no_five_hour_limit: bool,
-    /// The banked usage-limit reset count clauth last read: a claude account's
-    /// `limit_resets.json`, a codex account's usage cache. `null` with no
-    /// reading, never a zero nothing read. Never required: an older daemon's
-    /// body lacks it.
+    /// Usable usage-limit resets. A Claude entry uses its grant inventory.
+    /// A Codex entry uses the most recent count from the poll or credit list.
+    /// Unknown on an older daemon or before the first read.
     #[serde(default)]
     pub(crate) limit_resets: Option<u32>,
-    /// When that count was read, in the feed's `+00:00` form: a claude
-    /// account's off `limit_resets.json`'s own read stamp, a codex account's
-    /// off its own `fetched_at`. `null` with no reading, or a
-    /// claude reading with no stamp or one stamped in the future. A claude
-    /// entry's `fetched_at`/`stale` date only the usage cache, so they never
-    /// stand in for this. Never required: an older daemon's body lacks it.
+    /// UTC timestamp of the reset count, independent of window freshness.
     #[serde(default)]
     pub(crate) limit_resets_read_at: Option<String>,
+    /// Resets still held, including those temporarily unavailable.
+    #[serde(default)]
+    pub(crate) limit_resets_banked: Option<u32>,
+    /// Earliest known expiry of a remaining reset, in UTC. An absent date
+    /// makes no promise about how long an undated grant lasts.
+    #[serde(default)]
+    pub(crate) limit_reset_expires_at: Option<String>,
+    /// Known Claude window(s) covered by that grant, e.g. "7d fable".
+    #[serde(default)]
+    pub(crate) limit_reset_scope: Option<String>,
+    /// Last successful inventory lookup that supplied the expiry. A Codex
+    /// count-only usage poll never refreshes a deadline.
+    #[serde(default)]
+    pub(crate) limit_reset_expiry_read_at: Option<String>,
+    /// Opaque, profile-scoped account reference for validating a separate
+    /// client's reset confirmation. Carries no credential or permission.
+    #[serde(default)]
+    pub(crate) limit_reset_owner: Option<String>,
     /// The account is user-disabled. Absence from `profiles[]` cannot say so:
     /// the active account is listed either way.
     /// Never required: an older daemon's body lacks it, so a reader defaults
@@ -525,6 +537,138 @@ pub(crate) struct ProfileEntry {
     /// neither is known. Never required: an older daemon's body lacks it.
     #[serde(default)]
     pub(crate) plan_end: Option<PlanEndEntry>,
+}
+
+/// Display-only projection. No grant IDs, credit IDs, account identifiers
+/// or provider-supplied titles are part of the public reset summary.
+#[derive(Default)]
+struct ResetSummary {
+    usable: Option<u32>,
+    banked: Option<u32>,
+    read_at: Option<String>,
+    expires_at: Option<String>,
+    expiry_read_at: Option<String>,
+    scope: Option<String>,
+}
+
+fn reset_deadline(raw: Option<&str>) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(raw?)
+        .ok()
+        .map(|d| d.timestamp())
+}
+
+impl ResetSummary {
+    fn claude(reading: Option<crate::usage::LimitResets>, now: u64) -> Self {
+        let Some(r) = reading.filter(|r| r.credits.is_empty()) else {
+            return Self::default();
+        };
+        let read_at = r.fetched_at.filter(|at| *at <= now).map(ms_to_iso);
+        if r.grants.is_empty() {
+            return Self {
+                usable: Some(r.usable),
+                banked: r.banked,
+                read_at,
+                ..Self::default()
+            };
+        }
+
+        let mut usable = 0u32;
+        let mut banked = 0u32;
+        let mut earliest = None;
+        let mut scope = None;
+        for grant in r.grants.iter().filter(|g| g.resets_left() > 0) {
+            let end = reset_deadline(grant.ends_at());
+            if end.is_some_and(|at| at <= (now / 1000) as i64) {
+                continue;
+            }
+            banked = banked.saturating_add(grant.resets_left());
+            if grant.is_usable_now() && crate::usage::claude_reset::grant_id_is_sendable(&grant.id)
+            {
+                usable = usable.saturating_add(grant.resets_left());
+            }
+            if scope.is_none() && earliest.is_none()
+                || end.is_some() && (earliest.is_none() || end < earliest)
+            {
+                earliest = end;
+                let windows = grant.clears();
+                scope = (!windows.is_empty()
+                    && windows.iter().all(|w| {
+                        matches!(
+                            w.as_str(),
+                            "five_hour"
+                                | "seven_day"
+                                | "seven_day_opus"
+                                | "seven_day_sonnet"
+                                | "seven_day_overage_included"
+                        )
+                    }))
+                .then(|| crate::usage::claude_reset::windows_cell(windows));
+            }
+        }
+        Self {
+            usable: Some(usable),
+            banked: Some(banked),
+            expiry_read_at: earliest.and(read_at.clone()),
+            read_at,
+            expires_at: earliest.map(crate::usage::epoch_secs_to_iso),
+            scope,
+        }
+    }
+
+    /// The normal poll knows only the count. An older list may supply dates
+    /// when its count agrees, but must never resurrect an already spent reset.
+    fn codex(
+        poll: Option<u32>,
+        poll_at: Option<u64>,
+        list: Option<crate::usage::LimitResets>,
+        now: u64,
+    ) -> Self {
+        let mut result = Self {
+            usable: poll,
+            banked: poll,
+            read_at: poll.and(poll_at).map(ms_to_iso),
+            ..Self::default()
+        };
+        let Some(list) = list.filter(|r| r.grants.is_empty()) else {
+            return result;
+        };
+        let Some(at) = list.fetched_at.filter(|at| *at <= now) else {
+            return result;
+        };
+        let newer = poll.is_none() || poll_at.is_none_or(|stamp| at > stamp);
+        if !newer && poll != Some(list.usable) {
+            return result;
+        }
+        let mut count = 0u32;
+        let mut expired_since_poll = 0u32;
+        let mut earliest = None;
+        for credit in list.credits.iter().filter(|c| c.is_available()) {
+            if let Some(end) = reset_deadline(credit.expires_at.as_deref()) {
+                if end <= (now / 1000) as i64 {
+                    if poll_at.is_some_and(|t| end > (t / 1000) as i64) {
+                        expired_since_poll = expired_since_poll.saturating_add(1);
+                    }
+                    continue;
+                }
+                earliest = Some(earliest.map_or(end, |old: i64| old.min(end)));
+            }
+            count = count.saturating_add(1);
+        }
+        if newer {
+            result.usable = Some(count);
+            result.banked = Some(count);
+            result.read_at = Some(ms_to_iso(at));
+        }
+        if !newer && expired_since_poll > 0 {
+            result.usable = poll.map(|n| n.saturating_sub(expired_since_poll));
+            result.banked = result.usable;
+        }
+        if result.usable == Some(count) {
+            result.expires_at = earliest.map(crate::usage::epoch_secs_to_iso);
+            result.expiry_read_at = earliest.map(|_| ms_to_iso(at));
+        }
+        result
+    }
 }
 
 /// The per-profile entries [`build_status`] publishes — typed, so a reader
@@ -926,7 +1070,8 @@ pub(crate) fn build_profile_entries(
                 };
             // One load for the count and its stamp: a second read could pair a
             // new count with an old date.
-            let banked_resets = crate::profile_cache::claude_limit_resets_reading(name);
+            let resets =
+                ResetSummary::claude(crate::profile_cache::claude_limit_resets_reading(name), now);
             // A plan the entry's own disk body reads as canceled or refused
             // publishes no renewal.
             let plan_end = i64::try_from(now / 1000)
@@ -995,12 +1140,26 @@ pub(crate) fn build_profile_entries(
                 extra_usage,
                 credit_capped,
                 no_five_hour_limit,
-                limit_resets: banked_resets.as_ref().map(|r| r.usable),
-                limit_resets_read_at: banked_resets
-                    .as_ref()
-                    .and_then(|r| r.fetched_at)
-                    .filter(|at| *at <= now_ms())
-                    .map(ms_to_iso),
+                limit_resets: resets.usable,
+                limit_resets_read_at: resets.read_at,
+                limit_resets_banked: resets.banked,
+                limit_reset_expires_at: resets.expires_at,
+                limit_reset_scope: resets.scope,
+                limit_reset_expiry_read_at: resets.expiry_read_at,
+                limit_reset_owner: p
+                    .is_oauth()
+                    .then(|| {
+                        let anchor = load_profile_cache::<crate::profile::AccountId>(
+                            name,
+                            crate::profile_cache::ACCOUNT_ID_CACHE_FILE,
+                        );
+                        crate::limit_reset::owner_ref(
+                            crate::harness::Harness::Claude,
+                            name,
+                            anchor.as_deref(),
+                        )
+                    })
+                    .flatten(),
                 disabled: p.is_disabled(),
                 plan_end,
             }
@@ -1080,7 +1239,8 @@ pub(crate) fn build_codex_entries(
                 .and_then(|u| u.plan.as_ref())
                 .and_then(|p| p.codex_plan.as_deref())
                 .is_some_and(|plan| !plan.eq_ignore_ascii_case("free"));
-            let plan_end = crate::codex_auth::read_store_auth(name.as_str()).and_then(|a| {
+            let auth = crate::codex_auth::read_store_auth(name.as_str());
+            let plan_end = auth.as_ref().and_then(|a| {
                 codex_plan_until(
                     &a.id_token_plan_until()?,
                     a.id_token_plan_start().as_deref(),
@@ -1095,6 +1255,12 @@ pub(crate) fn build_codex_entries(
                 .as_ref()
                 .and_then(|u| u.limit_resets.as_ref())
                 .map(|r| r.usable);
+            let resets = ResetSummary::codex(
+                banked_resets,
+                clock_ms,
+                load_profile_cache(name, crate::profile_cache::LIMIT_RESETS_FILE),
+                now,
+            );
             ProfileEntry {
                 name: name.clone(),
                 active: active.is_some_and(|a| a == name),
@@ -1151,15 +1317,14 @@ pub(crate) fn build_codex_entries(
                 long_window_label: None,
                 third_party: None,
                 // The fork's additive keys, codex side (docs/ccsbar/DESIGN.md).
-                account_email: crate::codex_auth::read_store_auth(name.as_str())
-                    .and_then(|a| a.id_token_email()),
+                account_email: auth.as_ref().and_then(|a| a.id_token_email()),
                 codex_snapshot_at: codex_store_mtime_ms(name).map(ms_to_iso),
                 codex_rate_limit_reached: cached
                     .as_ref()
                     .and_then(|u| u.codex_limit_reached.clone()),
                 // Kept for ccsbar (wire stability): upstream's `limit_resets`
                 // count now carries the same reading, beside it.
-                codex_reset_credits: banked_resets.map(i64::from),
+                codex_reset_credits: resets.usable.map(i64::from),
                 codex_plan_until: plan_end.as_ref().map(|(until, _)| until.clone()),
                 codex_plan_until_estimated: plan_end.as_ref().is_some_and(|(_, est)| *est),
                 // The credit cap is a claude-side reading (the `/usage` spend
@@ -1169,11 +1334,17 @@ pub(crate) fn build_codex_entries(
                 extra_usage: None,
                 credit_capped: false,
                 no_five_hour_limit: false,
-                limit_resets: banked_resets,
-                // A codex count rides the usage cache, so the clock read off the
-                // body that carries it dates it, as it dates the entry; no count
-                // dates nothing.
-                limit_resets_read_at: banked_resets.and(clock_ms).map(ms_to_iso),
+                limit_resets: resets.usable,
+                limit_resets_read_at: resets.read_at,
+                limit_resets_banked: resets.banked,
+                limit_reset_expires_at: resets.expires_at,
+                limit_reset_scope: resets.scope,
+                limit_reset_expiry_read_at: resets.expiry_read_at,
+                limit_reset_owner: crate::limit_reset::owner_ref(
+                    crate::harness::Harness::Codex,
+                    name,
+                    auth.as_ref().and_then(|a| a.account_id()),
+                ),
                 // The codex roster has no disabled state.
                 disabled: false,
                 // A ChatGPT plan's end is not read.

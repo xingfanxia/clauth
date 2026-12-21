@@ -154,9 +154,14 @@ fn build_status_top_level_shape_and_active() {
             // Fork-only, additive: which harness owns the profile.
             "harness",
             "has_live_session",
+            "limit_reset_expires_at",
+            "limit_reset_expiry_read_at",
+            "limit_reset_owner",
+            "limit_reset_scope",
             // Additive: the banked usage-limit reset count clauth last read,
             // `null` with no reading.
             "limit_resets",
+            "limit_resets_banked",
             // Additive: when that count was read, `null` with no reading.
             "limit_resets_read_at",
             "name",
@@ -2778,6 +2783,11 @@ fn status_body_matches_legacy_json_bytes() {
                 no_five_hour_limit: false,
                 limit_resets: Some(3),
                 limit_resets_read_at: Some("2026-09-12T23:40:00+00:00".to_string()),
+                limit_resets_banked: Some(4),
+                limit_reset_expires_at: Some("2027-03-09T07:59:00+00:00".to_string()),
+                limit_reset_scope: Some("7d fable".to_string()),
+                limit_reset_expiry_read_at: Some("2026-09-12T23:40:00+00:00".to_string()),
+                limit_reset_owner: None,
                 disabled: false,
                 plan_end: Some(PlanEndEntry {
                     kind: "renews".to_string(),
@@ -2818,6 +2828,11 @@ fn status_body_matches_legacy_json_bytes() {
                 no_five_hour_limit: false,
                 limit_resets: None,
                 limit_resets_read_at: None,
+                limit_resets_banked: None,
+                limit_reset_expires_at: None,
+                limit_reset_scope: None,
+                limit_reset_expiry_read_at: None,
+                limit_reset_owner: None,
                 disabled: false,
                 plan_end: None,
             },
@@ -2859,6 +2874,11 @@ fn status_body_matches_legacy_json_bytes() {
                 no_five_hour_limit: false,
                 limit_resets: None,
                 limit_resets_read_at: None,
+                limit_resets_banked: None,
+                limit_reset_expires_at: None,
+                limit_reset_scope: None,
+                limit_reset_expiry_read_at: None,
+                limit_reset_owner: None,
                 disabled: false,
                 plan_end: None,
             },
@@ -2891,7 +2911,8 @@ fn status_body_matches_legacy_json_bytes() {
         r#""codex_snapshot_at":null,"codex_rate_limit_reached":null,"codex_reset_credits":null,"codex_plan_until":null,"#,
         r#""codex_plan_until_estimated":false,"spend":{"enabled":true,"percent":62.0},"#,
         r#""extra_usage":{"enabled":true,"percent":12.428},"credit_capped":false,"no_five_hour_limit":false,"limit_resets":3,"#,
-        r#""limit_resets_read_at":"2026-09-12T23:40:00+00:00","disabled":false,"#,
+        r#""limit_resets_read_at":"2026-09-12T23:40:00+00:00","limit_resets_banked":4,"#,
+        r#""limit_reset_expires_at":"2027-03-09T07:59:00+00:00","limit_reset_scope":"7d fable","limit_reset_expiry_read_at":"2026-09-12T23:40:00+00:00","limit_reset_owner":null,"disabled":false,"#,
         r#""plan_end":{"kind":"renews","date":"2026-10-15"}},"#,
         r#"{"name":"all-none","active":false,"rolling_token":false,"provider":"anthropic","#,
         r#""base_url":null,"tier":null,"harness":"claude","has_live_session":false,"auth_status":"ok","#,
@@ -2900,7 +2921,8 @@ fn status_body_matches_legacy_json_bytes() {
         r#""windows":[],"third_party":null,"account_email":null,"#,
         r#""codex_snapshot_at":null,"codex_rate_limit_reached":null,"codex_reset_credits":null,"codex_plan_until":null,"#,
         r#""codex_plan_until_estimated":false,"spend":null,"extra_usage":null,"credit_capped":false,"no_five_hour_limit":false,"limit_resets":null,"#,
-        r#""limit_resets_read_at":null,"disabled":false,"plan_end":null},"#,
+        r#""limit_resets_read_at":null,"limit_resets_banked":null,"limit_reset_expires_at":null,"#,
+        r#""limit_reset_scope":null,"limit_reset_expiry_read_at":null,"limit_reset_owner":null,"disabled":false,"plan_end":null},"#,
         r#"{"name":"null-stamp","active":false,"rolling_token":false,"provider":"anthropic","#,
         r#""base_url":null,"tier":null,"harness":"codex","has_live_session":false,"auth_status":"ok","#,
         r#""fetch_status":null,"stale":false,"fetched_at":null,"next_refresh_at":null,"#,
@@ -2910,7 +2932,8 @@ fn status_body_matches_legacy_json_bytes() {
         r#""codex_rate_limit_reached":"rate_limit_reached","codex_reset_credits":1,"#,
         r#""codex_plan_until":"2026-10-21T12:06:00+00:00","codex_plan_until_estimated":false,"spend":null,"#,
         r#""extra_usage":null,"credit_capped":false,"no_five_hour_limit":false,"limit_resets":null,"#,
-        r#""limit_resets_read_at":null,"disabled":false,"plan_end":null}]}"#,
+        r#""limit_resets_read_at":null,"limit_resets_banked":null,"limit_reset_expires_at":null,"#,
+        r#""limit_reset_scope":null,"limit_reset_expiry_read_at":null,"limit_reset_owner":null,"disabled":false,"plan_end":null}]}"#,
     );
     assert_eq!(serde_json::to_string(&body).unwrap(), expected);
 
@@ -4951,10 +4974,20 @@ fn an_entry_from_an_older_daemon_reads_with_no_banked_resets() {
     let entry = profiles[0].as_object_mut().unwrap();
     entry.remove("limit_resets");
     entry.remove("limit_resets_read_at");
+    entry.remove("limit_resets_banked");
+    entry.remove("limit_reset_expires_at");
+    entry.remove("limit_reset_scope");
+    entry.remove("limit_reset_expiry_read_at");
+    entry.remove("limit_reset_owner");
 
     let entries: Vec<ProfileEntry> = serde_json::from_value(v["profiles"].clone()).unwrap();
     assert_eq!(entries[0].limit_resets, None);
     assert_eq!(entries[0].limit_resets_read_at, None);
+    assert_eq!(entries[0].limit_resets_banked, None);
+    assert_eq!(entries[0].limit_reset_expires_at, None);
+    assert_eq!(entries[0].limit_reset_scope, None);
+    assert_eq!(entries[0].limit_reset_owner, None);
+    assert_eq!(entries[0].limit_reset_expiry_read_at, None);
     assert_eq!(entries[0].name.as_str(), "work");
 }
 
@@ -5653,4 +5686,143 @@ fn status_line_readings_inside_the_threshold_keep_an_account_current() {
         let v = status_value(&config, interval_ms, None, false);
         assert_eq!(v["profiles"][0]["stale"], stale, "{case}");
     }
+}
+
+#[test]
+fn reset_feed_claude_distinguishes_held_from_ready_and_names_the_next_expiry() {
+    let _home = HomeSandbox::new();
+    crate::testutil::register_names(&["work"]);
+    let config = AppConfig {
+        state: AppState::default(),
+        profiles: vec![oauth_profile("work")],
+    };
+    let status = crate::usage::claude_reset::read_status(r#"{"cedar_ember":{"grants":[
+        {"id":"used","ends_at":"2098-01-01T00:00:00Z","resets_left":0},
+        {"id":"old","ends_at":"2000-01-01T00:00:00Z","resets_left":1,"usable_now":true},
+        {"id":"private_grant","label":"private_title","ends_at":"2099-01-01T10:00:00Z","resets_left":1,"usable_now":true,"clears":["five_hour"]},
+        {"id":"cool","ends_at":"2099-01-01T12:00:00+08:00","resets_left":2,"usable_now":false,"clears":["seven_day_overage_included"]},
+        {"id":"unknown","ends_at":"invalid","resets_left":1,"usable_now":true,"clears":["private_scope"]}
+    ]}}"#).unwrap();
+    let reading = crate::usage::claude_reset::status_reading(&status);
+    crate::profile_cache::write_profile_cache(
+        &"work".into(),
+        crate::profile_cache::LIMIT_RESETS_FILE,
+        &reading,
+    );
+    let body = status_value(&config, 300_000, None, false);
+    let row = &body["profiles"][0];
+    assert_eq!(row["limit_resets"], 2);
+    assert_eq!(row["limit_resets_banked"], 4);
+    assert_eq!(row["limit_reset_expires_at"], "2099-01-01T04:00:00+00:00");
+    assert_eq!(row["limit_reset_scope"], "7d fable");
+    assert!(row["codex_reset_credits"].is_null());
+    assert!(!body.to_string().contains("private_"));
+}
+
+#[test]
+fn reset_feed_codex_reads_only_matching_available_credits_and_obeys_newer_zeroes() {
+    let _home = HomeSandbox::new();
+    crate::testutil::write_codex_roster(&["work"]);
+    let state = crate::codex_profiles::CodexState::load().unwrap();
+    let name = ProfileName::from("work");
+    let credits = serde_json::from_str::<crate::usage::codex_reset::ResetCredits>(
+        r#"{"credits":[
+        {"id":"private_used","status":"redeemed","expires_at":"2097-01-01T00:00:00Z"},
+        {"id":"private_late","status":"available","expires_at":"2099-01-01T00:00:00Z"},
+        {"id":"private_early","status":"available","expires_at":"2098-01-01T06:15:57.595273Z"},
+        {"id":"private_undated","status":"available"}
+    ]}"#,
+    )
+    .unwrap();
+    let mut list = crate::usage::codex_reset::credits_reading(&credits);
+    list.fetched_at = Some(10_000);
+    crate::profile_cache::write_profile_cache(
+        &name,
+        crate::profile_cache::LIMIT_RESETS_FILE,
+        &list,
+    );
+    let publish = |at, usable| {
+        crate::profile_cache::write_profile_cache(
+            &name,
+            USAGE_CACHE_FILE,
+            &UsageInfo {
+                limit_resets: Some(crate::usage::LimitResets {
+                    usable,
+                    ..Default::default()
+                }),
+                fetched_at: Some(at),
+                ..Default::default()
+            },
+        );
+        serde_json::to_value(&build_codex_entries(&state, 300_000, true)[0]).unwrap()
+    };
+    for (poll_at, count, expected_stamp) in [(5_000, 0, 10_000), (15_000, 3, 15_000)] {
+        let row = publish(poll_at, count);
+        assert_eq!(row["limit_resets"], 3);
+        assert_eq!(row["codex_reset_credits"], 3);
+        assert_eq!(row["limit_resets_banked"], 3);
+        assert_eq!(row["limit_resets_read_at"], ms_to_iso(expected_stamp));
+        assert_eq!(row["limit_reset_expiry_read_at"], ms_to_iso(10_000));
+        assert_eq!(row["limit_reset_expires_at"], "2098-01-01T06:15:57+00:00");
+        assert!(row["limit_reset_scope"].is_null());
+        assert!(!row.to_string().contains("private_"));
+    }
+    for newer in [0, 1] {
+        let row = publish(20_000, newer);
+        assert_eq!(row["limit_resets"], newer);
+        assert_eq!(row["codex_reset_credits"], newer);
+        assert!(row["limit_reset_expires_at"].is_null());
+    }
+}
+
+#[test]
+fn reset_feed_never_fabricates_expiry_or_uses_foreign_grants() {
+    let data: crate::usage::LimitResets = serde_json::from_str(
+        r#"{
+        "usable":1,"banked":1,"fetched_at":1,
+        "grants":[{"id":"grant","resets_left":1,"usable_now":true,"clears":["not_a_known_scope"]}]
+    }"#,
+    )
+    .unwrap();
+    let claude = ResetSummary::claude(Some(data.clone()), 100);
+    assert_eq!(claude.usable, Some(1));
+    assert!(claude.expires_at.is_none() && claude.scope.is_none());
+    assert_eq!(
+        ResetSummary::codex(None, None, Some(data), 100).usable,
+        None
+    );
+    let credits: crate::usage::LimitResets = serde_json::from_str(
+        r#"{
+        "usable":1,"banked":1,"fetched_at":1,
+        "credits":[{"id":"key","status":"available","expires_at":"2000-01-01T00:00:00Z"}]
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        ResetSummary::claude(Some(credits.clone()), 100).usable,
+        None
+    );
+    let cx = ResetSummary::codex(None, None, Some(credits), 1_790_000_000_000);
+    assert_eq!(cx.usable, Some(0));
+    assert!(cx.expires_at.is_none());
+}
+
+#[test]
+fn reset_feed_drops_a_credit_expired_since_both_list_and_poll() {
+    let list: crate::usage::LimitResets = serde_json::from_str(
+        r#"{
+        "usable":2,"banked":2,"fetched_at":1000,
+        "credits":[
+            {"id":"old","status":"available","expires_at":"1970-01-01T00:00:03Z"},
+            {"id":"next","status":"available","expires_at":"1970-01-01T00:00:06Z"}
+        ]
+    }"#,
+    )
+    .unwrap();
+    let result = ResetSummary::codex(Some(2), Some(2000), Some(list), 4000);
+    assert_eq!(result.usable, Some(1));
+    assert_eq!(result.banked, Some(1));
+    assert_eq!(result.read_at, Some(ms_to_iso(2000)));
+    assert_eq!(result.expiry_read_at, Some(ms_to_iso(1000)));
+    assert_eq!(result.expires_at, Some(ms_to_iso(6000)));
 }

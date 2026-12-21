@@ -7180,6 +7180,7 @@ fn limit_reset_takes_a_name_an_optional_id_and_list_or_yes() {
         id,
         list,
         yes,
+        ..
     } = command(&["limit-reset", "cx"])
     else {
         panic!("must parse");
@@ -7518,6 +7519,12 @@ fn limit_reset_lists_a_claude_accounts_grants_with_claude_codes_read() {
             "  g-cool  1/1   cooldown  5h, seven_day_blue  -        limit reset",
         ]
     );
+    let cached = stored_limit_resets().expect("listing updates the daemon's reading");
+    assert_eq!(
+        (cached.usable, cached.banked, cached.grants.len()),
+        (2, Some(3), 3)
+    );
+    assert!(cached.fetched_at.is_some());
     // 2027-03-09T07:59:00Z, the fixture's `ends_at` on both grants.
     let ends = crate::format::local_minute_stamp(1_804_579_140).expect("stamp");
     let real = stdout_of(|| {
@@ -7540,12 +7547,23 @@ fn limit_reset_lists_a_claude_accounts_grants_with_claude_codes_read() {
             ),
         ]
     );
+    let cached = stored_limit_resets().expect("second list");
+    assert_eq!(
+        cached.grants[0].ends_at(),
+        Some("2027-03-09T07:59:00+00:00")
+    );
     let none = stdout_of(|| {
         limit_reset_with("cl2", None, false, false, &urls, no_prompt).expect("--list lists");
     });
     assert_eq!(
         none,
         ["clauth: no limit resets available on 'cl2' (no_grant)."]
+    );
+
+    let empty = stored_limit_resets().expect("explicit no_grant replaces the previous count");
+    assert_eq!(
+        (empty.usable, empty.banked, empty.grants.len()),
+        (0, Some(0), 0)
     );
 
     let seen = handle.join().expect("join stub");
@@ -9308,7 +9326,7 @@ fn limit_reset_a_codex_list_lands_under_its_own_login_and_forget_drops_it() {
         (200, CODEX_TWO_AVAILABLE.to_string())
     });
     let urls = usage::codex_reset::ResetUrls::under(&addr);
-    crate::limit_reset::list_codex("cx", &urls).expect("the read lists");
+    crate::limit_reset::list_codex("cx", &urls, None).expect("the read lists");
     handle.join().expect("join stub");
     assert!(
         !path.is_file(),
@@ -9319,7 +9337,7 @@ fn limit_reset_a_codex_list_lands_under_its_own_login_and_forget_drops_it() {
     let (addr, handle) =
         crate::testutil::serve_endpoints_raw(1, |_, _i| (200, CODEX_TWO_AVAILABLE.to_string()));
     let urls = usage::codex_reset::ResetUrls::under(&addr);
-    crate::limit_reset::list_codex("cx", &urls).expect("the read lists");
+    crate::limit_reset::list_codex("cx", &urls, None).expect("the read lists");
     handle.join().expect("join stub");
     assert!(
         path.is_file(),
@@ -13129,4 +13147,224 @@ mod unsaved_login_delete_question {
         );
         assert!(account_kept("a"), "the account stays");
     }
+}
+
+#[test]
+fn limit_reset_claude_list_preserves_cache_on_failure_login_change_or_newer_read() {
+    for scenario in ["limited", "relogin", "concurrent"] {
+        let _home = crate::testutil::HomeSandbox::new();
+        seed_claude_reset_profiles();
+        crate::testutil::write_claude_limit_resets("cl2", 7, &[], None, 1);
+        let (addr, handle) = crate::testutil::serve_endpoints_raw(1, move |_, _| {
+            match scenario {
+                "limited" => return (429, "rate limited".to_owned()),
+                "relogin" => {
+                    let mut p = crate::profile::load_profile(&"cl2".into()).unwrap();
+                    p.credentials
+                        .as_mut()
+                        .unwrap()
+                        .claude_ai_oauth
+                        .as_mut()
+                        .unwrap()
+                        .access_token = "different-login".into();
+                    crate::profile::save_profile(&p).unwrap();
+                }
+                _ => {
+                    crate::testutil::write_claude_limit_resets("cl2", 0, &[], None, usage::now_ms())
+                }
+            }
+            (200, CEDAR_EMBER_THREE_GRANTS.to_string())
+        });
+        let urls = usage::codex_reset::ResetUrls::under(&addr);
+        limit_reset_with("cl2", None, false, false, &urls, no_prompt)
+            .expect_err("untrustworthy listing");
+        assert_eq!(request_lines(&handle.join().unwrap()), [RESET_READ]);
+        assert_eq!(
+            stored_limit_resets().unwrap().usable,
+            if scenario == "concurrent" { 0 } else { 7 }
+        );
+    }
+}
+
+/// The same grant ID can be present on several accounts. The menu's
+/// confirmation must still refer to the listed login after a re-login.
+#[test]
+fn limit_reset_bound_to_old_owner_refuses_list_and_spend_before_network() {
+    let _home = crate::testutil::HomeSandbox::new();
+    seed_limit_reset_rosters();
+    seed_claude_reset_profiles();
+    let (listener, urls) = untouched_reset_urls();
+    let owner = crate::limit_reset::owner_ref;
+    use crate::harness::Harness::{Claude, Codex};
+    let previous = owner(Claude, "cl2", Some("old-user")).unwrap();
+    assert_eq!(previous.len(), 64);
+    assert_ne!(
+        owner(Codex, "cl2", Some("old-user")),
+        Some(previous.clone())
+    );
+    assert_ne!(
+        owner(Claude, "other", Some("old-user")),
+        Some(previous.clone())
+    );
+    assert!(owner(Claude, "cl2", None).is_none());
+    assert!(owner(Claude, "cl2", Some(" ")).is_none());
+    for (name, expected) in [
+        ("cl2", previous.clone()),
+        ("cx", owner(Codex, "cx", Some("old-user")).unwrap()),
+    ] {
+        for id in [None, Some("common-grant")] {
+            let err =
+                limit_reset_with_owner(name, id, true, false, &urls, Some(&expected), no_prompt)
+                    .expect_err("a missing or replaced owner is not the confirmed account");
+            assert!(err.to_string().contains("cannot be verified"));
+        }
+    }
+    crate::profile_cache::write_profile_cache(
+        &"cl2".into(),
+        crate::profile_cache::ACCOUNT_ID_CACHE_FILE,
+        &crate::profile::AccountId::from("new-user"),
+    );
+    let err = limit_reset_with_owner(
+        "cl2",
+        Some("common-grant"),
+        true,
+        false,
+        &urls,
+        Some(&previous),
+        no_prompt,
+    )
+    .expect_err("a reused grant ID must not spend on the new login");
+    assert!(err.to_string().contains("cannot be verified"));
+    assert_nothing_sent(&listener);
+}
+
+#[test]
+fn limit_reset_matching_owner_lists_each_provider_without_a_post() {
+    let _home = crate::testutil::HomeSandbox::new();
+    seed_limit_reset_rosters();
+    seed_claude_reset_profiles();
+    crate::profile_cache::write_profile_cache(
+        &"cl2".into(),
+        crate::profile_cache::ACCOUNT_ID_CACHE_FILE,
+        &crate::profile::AccountId::from("user-a"),
+    );
+    let (base, server) = crate::testutil::serve_endpoints_raw(2, |path, _| {
+        if path.starts_with("/api/oauth/usage") {
+            (200, CEDAR_EMBER_THREE_GRANTS.to_owned())
+        } else {
+            (200, CODEX_TWO_AVAILABLE.to_owned())
+        }
+    });
+    let urls = usage::codex_reset::ResetUrls::under(&base);
+    for (harness, name, account) in [
+        (crate::harness::Harness::Claude, "cl2", "user-a"),
+        (crate::harness::Harness::Codex, "cx", "acc"),
+    ] {
+        let owner = crate::limit_reset::owner_ref(harness, name, Some(account)).unwrap();
+        let Command::LimitReset {
+            expect_reset_owner,
+            id,
+            ..
+        } = command(&[
+            "limit-reset",
+            name,
+            "--list",
+            "--expect-reset-owner",
+            &owner,
+        ])
+        else {
+            panic!("must parse");
+        };
+        assert_eq!(expect_reset_owner.as_deref(), Some(owner.as_str()));
+        assert!(id.is_none());
+        let table = stdout_of(|| {
+            limit_reset_with_owner(name, None, false, false, &urls, Some(&owner), no_prompt)
+                .unwrap();
+        });
+        assert!(table.iter().any(|line| line.contains("ready")));
+        assert!(!table.iter().any(|line| line.contains(&owner)));
+    }
+    let calls = server.join().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(request_lines(&calls).iter().all(|r| r.starts_with("GET ")));
+}
+
+#[test]
+fn limit_reset_codex_slow_get_cannot_resurrect_a_spent_credit() {
+    let _home = crate::testutil::HomeSandbox::new();
+    seed_limit_reset_rosters();
+    let (base, server) = crate::testutil::serve_endpoints_raw(1, |_, _| {
+        let newer = usage::codex_reset::credits_reading(&Default::default());
+        crate::profile_cache::write_profile_cache(
+            &"cx".into(),
+            crate::profile_cache::LIMIT_RESETS_FILE,
+            &newer,
+        );
+        (200, CODEX_TWO_AVAILABLE.to_string())
+    });
+    let urls = usage::codex_reset::ResetUrls::under(&base);
+    let owner =
+        crate::limit_reset::owner_ref(crate::harness::Harness::Codex, "cx", Some("acc")).unwrap();
+    crate::limit_reset::list_codex("cx", &urls, Some(&owner)).expect_err("a newer inventory won");
+    let cached = crate::profile_cache::load_profile_cache::<usage::LimitResets>(
+        &"cx".into(),
+        crate::profile_cache::LIMIT_RESETS_FILE,
+    )
+    .unwrap();
+    assert_eq!(cached.usable, 0);
+    assert!(cached.credits.is_empty());
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+fn limit_reset_late_post_spend_refresh_keeps_newer_zero_for_both_providers() {
+    let _home = crate::testutil::HomeSandbox::new();
+    seed_limit_reset_rosters();
+    seed_claude_reset_profiles();
+    let write_newer_zero = |name: &str| {
+        crate::profile_cache::write_profile_cache(
+            &name.into(),
+            crate::profile_cache::LIMIT_RESETS_FILE,
+            &usage::LimitResets {
+                usable: 0,
+                banked: Some(0),
+                fetched_at: Some(usage::now_ms()),
+                ..Default::default()
+            },
+        );
+    };
+    let (urls, server) = claude_spend_stub(
+        4,
+        move |i| {
+            if i > 0 {
+                write_newer_zero("cl2");
+            }
+            CEDAR_EMBER_THREE_GRANTS.to_owned()
+        },
+        |_| (200, CLAUDE_SPENT.to_owned()),
+    );
+    limit_reset_with("cl2", Some("g-week"), true, false, &urls, no_prompt).unwrap();
+    assert_eq!(
+        request_lines(&server.join().unwrap()),
+        [RESET_READ, RESET_PROFILE, RESET_SPEND, RESET_READ]
+    );
+    assert_eq!(stored_limit_resets().unwrap().usable, 0);
+
+    let (base, server) = crate::testutil::serve_endpoints_raw(3, move |_, i| match i {
+        0 => (200, CODEX_TWO_AVAILABLE.to_string()),
+        1 => (200, CODEX_CONSUMED.to_string()),
+        _ => {
+            write_newer_zero("cx");
+            (200, CODEX_SOON_REDEEMED.to_string())
+        }
+    });
+    let urls = usage::codex_reset::ResetUrls::under(&base);
+    limit_reset_with("cx", Some("soon"), true, false, &urls, no_prompt).unwrap();
+    assert_eq!(server.join().unwrap().len(), 3);
+    let cached = crate::profile_cache::load_profile_cache::<usage::LimitResets>(
+        &"cx".into(),
+        crate::profile_cache::LIMIT_RESETS_FILE,
+    )
+    .unwrap();
+    assert_eq!(cached.usable, 0);
 }

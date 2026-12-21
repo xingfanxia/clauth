@@ -2117,3 +2117,39 @@ fn list_table_marks_a_keyless_proxy_account_on_its_bind() {
         ],
     );
 }
+
+#[test]
+fn list_table_includes_remaining_resets_and_nearest_local_expiry() {
+    let _home = HomeSandbox::new();
+    let config = AppConfig {
+        state: AppState::default(),
+        profiles: vec![oauth("work")],
+    };
+    warm_usage("work", 20.0, 40.0);
+    let at = future_iso(172_800);
+    let reading: crate::usage::LimitResets = serde_json::from_value(serde_json::json!({
+        "usable": 1, "banked": 2, "fetched_at": crate::usage::now_ms(),
+        "grants": [
+            {"id":"one","resets_left":1,"usable_now":true,"ends_at":at,"clears":["seven_day_overage_included"]},
+            {"id":"two","resets_left":1,"usable_now":false}
+        ]
+    })).unwrap();
+    write_profile_cache(
+        &"work".into(),
+        crate::profile_cache::LIMIT_RESETS_FILE,
+        &reading,
+    );
+    let entries = build_profile_entries(
+        &config,
+        300_000,
+        None,
+        false,
+        &crate::claude_jobs::job_trees(),
+    );
+    let table = render_table(&config, &entries);
+    let local = crate::usage::codex_reset::minute_stamp(&at);
+    assert!(
+        table.contains(&format!("1/2 resets ready, next expiry {local} [7d fable]")),
+        "{table}"
+    );
+}

@@ -13,12 +13,48 @@ use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 
+use crate::harness::Harness;
 use crate::profile::{AppConfig, Profile, ProfileName};
 use crate::usage::codex_reset::ResetUrls;
 use crate::usage::{self, claude_reset, codex_reset, limit_reset_pending as pending};
 
+/// Account-scoped reference for a menu-bar confirmation. A grant ID may
+/// recur across users. Bind the UI to the provider's stable account identity
+/// without placing the raw identifier or any credential in argv or the feed.
+pub(crate) fn owner_ref(harness: Harness, name: &str, account: Option<&str>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let id = account.filter(|s| !s.trim().is_empty())?;
+    let mut hash = Sha256::new();
+    for part in ["clauth-limit-reset-v1", harness.as_str(), name, id] {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    Some(hex::encode(hash.finalize()))
+}
+
+fn check_owner(
+    expected: Option<&str>,
+    harness: Harness,
+    name: &str,
+    account: Option<&str>,
+) -> Result<()> {
+    if let Some(expected) = expected
+        && owner_ref(harness, name, account).as_deref() != Some(expected)
+    {
+        anyhow::bail!(
+            "the account behind '{name}' changed or cannot be verified. Check its resets again"
+        );
+    }
+    Ok(())
+}
+
 /// What a spend asks its surface and tells it.
 pub(crate) trait SpendSurface {
+    /// A separate-process confirmation carries its original login reference.
+    fn expected_owner(&self) -> Option<&str> {
+        None
+    }
+
     /// The question before anything is spent; `false` aborts with nothing
     /// sent. Never asked under `yes`.
     fn confirm(&mut self, prompt: &str) -> Result<bool>;
@@ -68,12 +104,32 @@ pub(crate) fn list_claude(
     config: &AppConfig,
     profile: &Profile,
     urls: &ResetUrls,
+    owner: Option<&str>,
 ) -> Result<Vec<String>> {
     let canonical = &profile.name;
     let access_token = claude_preconditions(config, profile)?;
+    let identity = usage::spawn_oauth_identity(canonical, access_token);
+    check_owner(
+        owner,
+        Harness::Claude,
+        canonical,
+        identity.anchor.as_deref(),
+    )?;
+    let previous = InventoryRead::start(canonical);
     let status =
         claude_reset::read_status_at(&claude_reset::read_url(&urls.claude_origin), access_token)
             .map_err(|e| anyhow::anyhow!(claude_reset::read_failure(canonical, &e)))?;
+    // Publish the same account-scoped reading the hourly poll would have
+    // landed. A concurrent refresh or spend may already have replaced it.
+    match land_claude(canonical, &identity, &status, previous)? {
+        Some(true) => {}
+        Some(false) if owner.is_none() => {
+            crate::out::errln!("clauth: could not cache the reset list for '{canonical}'")
+        }
+        Some(false) | None => {
+            anyhow::bail!("could not save a verified reset list for '{canonical}'. Check again")
+        }
+    }
     let mut lines = claude_reset::describe_grants(canonical, &status);
     let path = pending::path::<pending::ClaudePending>(canonical)?;
     if let Some(record) = pending::fresh_record::<pending::ClaudePending>(&path) {
@@ -130,6 +186,12 @@ pub(crate) fn spend_claude(
     // the post-spend refresh lands its re-read only while the stored login is
     // still this one.
     let identity = usage::spawn_oauth_identity(canonical, access_token);
+    check_owner(
+        surface.expected_owner(),
+        Harness::Claude,
+        canonical,
+        identity.anchor.as_deref(),
+    )?;
     // The spend serializes on the account's limit-reset lock before the first
     // request, so a second run waits and re-decides on what this one leaves.
     let spend_lock = pending::LimitResetLock::acquire(canonical, |line| surface.note(line))?;
@@ -264,12 +326,70 @@ pub(crate) fn spend_claude(
 /// holds, so a failed re-read keeps it. A reading with no stamp counts as
 /// older.
 fn stored_reading_is_newer(name: &ProfileName, sent_at_ms: u64) -> bool {
+    stored_reading_time(name).is_some_and(|at| at >= sent_at_ms)
+}
+
+fn stored_reading_time(name: &ProfileName) -> Option<u64> {
     crate::profile_cache::load_profile_cache::<usage::LimitResets>(
         name,
         crate::profile_cache::LIMIT_RESETS_FILE,
     )
     .and_then(|r| r.fetched_at)
-    .is_some_and(|at| at >= sent_at_ms)
+}
+
+/// Capture before the GET. A slow list must not put a consumed reset back
+/// after a concurrent spend read the new inventory. Compare under the flock.
+pub(crate) struct InventoryRead {
+    previous: Option<u64>,
+    started_at: u64,
+}
+
+impl InventoryRead {
+    pub(crate) fn start(name: &ProfileName) -> Self {
+        Self {
+            previous: stored_reading_time(name),
+            started_at: usage::now_ms(),
+        }
+    }
+
+    pub(crate) fn stamp(&self, reading: &mut usage::LimitResets) {
+        // Date each response by the start of the GET. A later completion
+        // need not have observed a later inventory.
+        reading.fetched_at = Some(self.started_at);
+    }
+
+    pub(crate) fn superseded(&self, name: &ProfileName) -> bool {
+        let current = stored_reading_time(name);
+        // Retain a deletion or a newer observation, but allow a later-started
+        // GET to replace an earlier one that finished while it was in flight.
+        current != self.previous && current.is_none_or(|at| at >= self.started_at)
+    }
+}
+
+/// None means the result is no longer for this login or a newer reading
+/// landed during a list request. No lock is held while contacting Anthropic.
+fn land_claude(
+    name: &ProfileName,
+    identity: &usage::OAuthIdentity,
+    status: &claude_reset::ResetStatus,
+    request: InventoryRead,
+) -> Result<Option<bool>> {
+    let mut reading = claude_reset::status_reading(status);
+    request.stamp(&mut reading);
+    crate::lock::with_state_lock(|_held| {
+        let (disk, unreadable) = usage::read_oauth_for_compare(name);
+        if unreadable || usage::oauth_changed(identity, &disk) || request.superseded(name) {
+            return Ok(None);
+        }
+        Ok(Some(
+            crate::profile_cache::write_profile_cache_reported_for(
+                crate::harness::Harness::Claude,
+                name,
+                crate::profile_cache::LIMIT_RESETS_FILE,
+                &reading,
+            ),
+        ))
+    })
 }
 
 /// The post-spend refresh: after a settled spend that moved the count, the
@@ -297,25 +417,10 @@ fn refresh_claude(
     sent_at_ms: u64,
     surface: &mut impl SpendSurface,
 ) -> bool {
+    let request = InventoryRead::start(canonical);
     match claude_reset::read_status_at(&claude_reset::read_url(origin), access_token) {
         Ok(status) => {
-            let reading = claude_reset::status_reading(&status);
-            // `None` when the gate kept the reading off a login that moved or
-            // could not be read; otherwise whether the write landed.
-            let stored = crate::lock::with_state_lock(|_held| {
-                let (disk, unreadable) = usage::read_oauth_for_compare(canonical);
-                if unreadable || usage::oauth_changed(identity, &disk) {
-                    return Ok(None);
-                }
-                Ok(Some(
-                    crate::profile_cache::write_profile_cache_reported_for(
-                        crate::harness::Harness::Claude,
-                        canonical,
-                        crate::profile_cache::LIMIT_RESETS_FILE,
-                        &reading,
-                    ),
-                ))
-            });
+            let stored = land_claude(canonical, identity, &status, request);
             match stored {
                 Ok(Some(true)) => true,
                 Ok(Some(false)) => {
@@ -431,6 +536,8 @@ pub(crate) enum CodexLand {
     /// The store names another account now: nothing written, and the next
     /// pass reads under the new login.
     AccountMoved,
+    /// A concurrent write already replaced the inventory this GET began with.
+    Superseded,
     /// The state flock could not be taken: nothing written, and the account
     /// keeps its hour.
     LockTimedOut,
@@ -451,10 +558,12 @@ pub(crate) fn land_codex(
     canonical: &str,
     login: &CodexLogin,
     credits: &codex_reset::ResetCredits,
+    request: InventoryRead,
     timed_out: Option<&AtomicBool>,
 ) -> CodexLand {
     let name = ProfileName::from(canonical);
-    let reading = codex_reset::credits_reading(credits);
+    let mut reading = codex_reset::credits_reading(credits);
+    request.stamp(&mut reading);
     match crate::lock::with_state_lock_flag(timed_out, |_held| {
         let (account_id, unreadable) = usage::read_codex_for_compare(&name);
         if unreadable {
@@ -462,6 +571,9 @@ pub(crate) fn land_codex(
         }
         if account_id != login.account_id {
             return Ok(CodexLand::AccountMoved);
+        }
+        if request.superseded(&name) {
+            return Ok(CodexLand::Superseded);
         }
         if !crate::profile_cache::write_profile_cache_reported_for(
             crate::harness::Harness::Codex,
@@ -480,11 +592,25 @@ pub(crate) fn land_codex(
 
 /// The codex arm's listing: the read (landed for the TUI), then the table and,
 /// while a fresh record waits, the note naming the command that re-sends it.
-pub(crate) fn list_codex(canonical: &str, urls: &ResetUrls) -> Result<Vec<String>> {
+pub(crate) fn list_codex(
+    canonical: &str,
+    urls: &ResetUrls,
+    owner: Option<&str>,
+) -> Result<Vec<String>> {
     let login = codex_preconditions(canonical)?;
+    check_owner(
+        owner,
+        Harness::Codex,
+        canonical,
+        login.account_id.as_deref(),
+    )?;
+    let request = InventoryRead::start(&ProfileName::from(canonical));
     let credits = read_codex(&login, urls)
         .map_err(|e| anyhow::anyhow!(codex_reset::list_failure(canonical, &e)))?;
-    land_codex(canonical, &login, &credits, None);
+    let landed = land_codex(canonical, &login, &credits, request, None);
+    if owner.is_some() && landed != CodexLand::Written {
+        anyhow::bail!("could not verify the reset list for '{canonical}'. Check again");
+    }
     let mut lines = codex_reset::describe_reset_credits(canonical, &credits);
     let path = pending::path::<pending::CodexPending>(&ProfileName::from(canonical))?;
     if let Some(record) = pending::fresh_record::<pending::CodexPending>(&path) {
@@ -510,6 +636,12 @@ pub(crate) fn spend_codex(
     surface: &mut impl SpendSurface,
 ) -> Result<Spent> {
     let login = codex_preconditions(canonical)?;
+    check_owner(
+        surface.expected_owner(),
+        Harness::Codex,
+        canonical,
+        login.account_id.as_deref(),
+    )?;
     refuse_unconfirmed(canonical, yes, interactive)?;
     let profile = ProfileName::from(canonical);
     let spend_lock = pending::LimitResetLock::acquire(&profile, |line| surface.note(line))?;
@@ -633,11 +765,14 @@ fn refresh_codex(
     this_send_at_ms: u64,
     surface: &mut impl SpendSurface,
 ) -> bool {
+    let name = ProfileName::from(canonical);
+    let request = InventoryRead::start(&name);
     let err = match read_codex(login, urls) {
-        Ok(credits) => return land_codex(canonical, login, &credits, None) == CodexLand::Written,
+        Ok(credits) => {
+            return land_codex(canonical, login, &credits, request, None) == CodexLand::Written;
+        }
         Err(err) => err,
     };
-    let name = ProfileName::from(canonical);
     // The drop's outcome, decided under the state flock so the line prints
     // only what happened, the claude arm's shape.
     let drop = match crate::lock::with_state_lock(|_held| {

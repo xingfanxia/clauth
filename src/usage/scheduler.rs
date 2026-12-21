@@ -8962,7 +8962,7 @@ pub(crate) fn claude_resets_tick(
 /// One pass of the claude banked-reset side read at virtual time `now` (epoch
 /// ms). `now` is the ONLY clock the hourly gate reads, so a test drives the
 /// cadence without touching the wall clock; the file's `fetched_at` stamp is
-/// the real clock at the response, as the poll's own stamp is.
+/// the real clock at the start of the inventory request.
 ///
 /// Each claude OAuth account the poll would poll gets one GET of the side
 /// read an hour, and once more inside the hour when a fresh landing marked it
@@ -9199,12 +9199,14 @@ fn claude_resets_tick_flagged(
                     #[cfg(test)]
                     probe_panic::hit(name.as_str());
                     await_request_slot(ANTHROPIC_ORIGIN);
+                    let request = crate::limit_reset::InventoryRead::start(&name);
                     let read = claude_reset::read_status_hinted_at(&url, &access_token);
                     // A drain that stopped waiting on this worker drops this
                     // send; harmless. A panicking worker never reaches here.
                     let _ = tx.send((
                         index,
                         ClaudeResetsRead {
+                            request,
                             name,
                             epoch_at_spawn,
                             identity,
@@ -9236,6 +9238,7 @@ fn claude_resets_tick_flagged(
 
     for outcome in drain_completions(&rx, &workers, &state.activity) {
         let ClaudeResetsRead {
+            request,
             name,
             epoch_at_spawn,
             identity,
@@ -9277,7 +9280,8 @@ fn claude_resets_tick_flagged(
                 continue;
             }
         };
-        let reading = claude_reset::status_reading(&status);
+        let mut reading = claude_reset::status_reading(&status);
+        request.stamp(&mut reading);
         // A login another process installed (a CLI `clauth login`) moves
         // no epoch here, so the write and the stamp are gated on the
         // stored identity under the state flock: a readable moved login
@@ -9293,7 +9297,7 @@ fn claude_resets_tick_flagged(
             }
             let (disk, unreadable) = crate::usage::read_oauth_for_compare(&name);
             let ok = !unreadable && !crate::usage::oauth_changed(&identity, &disk);
-            if ok {
+            if ok && !request.superseded(&name) {
                 write_profile_cache_for(Harness::Claude, &name, LIMIT_RESETS_FILE, &reading);
             }
             Ok::<(bool, bool), anyhow::Error>((ok, unreadable))
@@ -9346,6 +9350,7 @@ fn claude_resets_tick_flagged(
 /// One side read's answer plus the spawn-time captures its landing compares,
 /// sent on the leg's completion channel.
 struct ClaudeResetsRead {
+    request: crate::limit_reset::InventoryRead,
     name: ProfileName,
     epoch_at_spawn: u64,
     identity: crate::usage::OAuthIdentity,
@@ -9711,6 +9716,7 @@ fn codex_resets_tick_flagged(
                     #[cfg(test)]
                     probe_panic::hit(name.as_str());
                     await_request_slot(CODEX_USAGE_ORIGIN);
+                    let request = crate::limit_reset::InventoryRead::start(&name);
                     let read = crate::usage::codex_reset::list_reset_credits_hinted_at(
                         &url,
                         &login.access_token,
@@ -9722,6 +9728,7 @@ fn codex_resets_tick_flagged(
                     drop(tx.send((
                         index,
                         CodexResetsRead {
+                            request,
                             name,
                             epoch_at_spawn,
                             login,
@@ -9753,6 +9760,7 @@ fn codex_resets_tick_flagged(
 
     for outcome in drain_completions(&rx, &workers, &state.activity) {
         let CodexResetsRead {
+            request,
             name,
             epoch_at_spawn,
             login,
@@ -9786,7 +9794,13 @@ fn codex_resets_tick_flagged(
                     continue;
                 }
                 if matches!(
-                    crate::limit_reset::land_codex(name.as_str(), &login, &credits, timed_out),
+                    crate::limit_reset::land_codex(
+                        name.as_str(),
+                        &login,
+                        &credits,
+                        request,
+                        timed_out
+                    ),
                     crate::limit_reset::CodexLand::AccountMoved
                 ) {
                     continue;
@@ -9857,6 +9871,7 @@ fn codex_resets_tick_flagged(
 /// One codex side read's answer plus the spawn-time login its landing
 /// compares, sent on the leg's completion channel.
 struct CodexResetsRead {
+    request: crate::limit_reset::InventoryRead,
     name: ProfileName,
     epoch_at_spawn: u64,
     login: crate::limit_reset::CodexLogin,

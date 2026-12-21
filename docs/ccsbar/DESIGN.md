@@ -238,25 +238,31 @@ use `decodeIfPresent`; schema stays 1):
   (upstream's stored plan verdict, `UsageInfo::no_five_hour_limit`): hide the
   5h row and its threshold. `false` with no reading and on codex and
   third-party entries; absent on an older daemon, which reads as `false`.
-- per-profile `codex_reset_credits` (CDX-6, codex-only, else `null`) — banked
-  rate-limit reset credits (`rate_limit_reset_credits.available_count` on the
-  same `wham/usage` body the poll reads). `null` until a poll has carried a
-  count (older daemons, or no poll yet): render nothing, never "0 banked".
-  The poll only READS the count. Spending one is an explicit operator action
-  (2026-09-22). Since upstream `e14af42d` (fork UPS-26) the command never
-  picks a reset: `clauth limit-reset <name>` (or `--list`) prints the
-  account's resets as a table (`ID  LEFT  STATE  RESETS  EXPIRES  LABEL`,
-  two-space indent), and `clauth limit-reset <name> <id> --yes` spends the
-  one that id names, through codex's own `wham/rate-limit-reset-credits`
-  list/consume pair (wiki `Codex.md` § Use a usage-limit reset).
-  `clauth limit-reset <name> --yes` with no id is a clap usage error (exit
-  2) and spends nothing. A client that offers it lists, picks the id, and
-  spawns the spend after its OWN confirm, never on a tap alone: exit 0 →
-  stdout's first line is the summary (`clauth: used a usage-limit reset on
-  '<name>': 2 windows reopened, 1 left.`); non-zero → stderr `Error:
-  <one-line reason>` (exit 2 for a usage error or an unknown name, 1
-  otherwise, including an id the list does not name). The count in this field moves at the next poll, so the
-  client asks the socket for a `refresh` of that profile afterwards.
+- Claude and Codex reset inventory (additive, schema 2). `limit_resets`
+  counts usable resets. `limit_resets_banked` also counts temporarily
+  unavailable ones. `limit_resets_read_at` dates the count independently
+  of the windows. `limit_reset_expires_at` is the earliest known deadline
+  among remaining resets and `limit_reset_scope` names the affected Claude
+  windows where known. All are optional. Readers must distinguish a zero
+  balance from missing data and avoid inferring expiry from a window reset.
+  `codex_reset_credits` mirrors the Codex count for older clients. The
+  newest credit list or poll supplies the count. When a newer poll disagrees
+  with the last list, omit the older list's deadline. The field
+  `limit_reset_expiry_read_at` dates the inventory behind that deadline.
+  A slow check cannot overwrite a newer inventory saved during its request.
+- A read-only check runs `clauth limit-reset <name> --list`. The table
+  columns are `ID  LEFT  STATE  RESETS  EXPIRES  LABEL`. The display uses
+  local time. The daemon publishes no IDs. A client must obtain a fresh
+  list and separately confirm the specific reset before running the spend.
+  No ID means no spend. A failed check is never permission to use an old
+  listing. The command rechecks availability on the provider. No daemon
+  socket command spends a reset.
+- `limit_reset_owner` is the optional profile-scoped reference used to
+  guard against a re-login between checking and confirming. Pass it to both
+  invocations as `--expect-reset-owner <ref>`. An unknown owner is read-only
+  in ccsbar. A changed owner or ambiguous name stops the bound command before
+  any provider request. Never retry an unconfirmed spend without the guard.
+
 - per-profile `codex_plan_until` (codex-only, else `null`) — when the
   account's paid plan period ends (RFC-3339), read from the stored login's
   id_token claim `chatgpt_subscription_active_until`. It is a snapshot from

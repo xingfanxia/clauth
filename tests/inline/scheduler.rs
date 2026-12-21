@@ -44084,3 +44084,50 @@ fn a_provider_members_dead_set_judgment_ignores_the_oauth_legs_landing() {
         "an OAuth body's landing mark must not lift a provider member's dead-set judgment"
     );
 }
+
+/// A read-only check or a post-spend refresh may publish a newer list while
+/// an hourly side request is still on the wire.
+#[test]
+fn a_late_hourly_reset_read_keeps_the_newer_claude_and_codex_inventory() {
+    let home = crate::testutil::HomeSandbox::new();
+    let claude = save_unanchored_login("cla", "at.cla");
+    crate::testutil::register_names(&["cla"]);
+    crate::testutil::write_codex_roster(&["cx"]);
+    crate::testutil::write_codex_store("cx", &crate::testutil::codex_auth_body("at.cx", "rt.cx"));
+    let (base, server) = crate::testutil::serve_endpoints_raw(2, |path, _| {
+        let (name, body) = if path == CEDAR_EMBER_READ {
+            ("cla", CEDAR_EMBER_THREE_GRANTS)
+        } else {
+            ("cx", CODEX_RESET_LIST_BODY)
+        };
+        let newer = crate::usage::LimitResets {
+            usable: 0,
+            banked: Some(0),
+            fetched_at: Some(crate::usage::now_ms()),
+            ..Default::default()
+        };
+        crate::profile_cache::write_profile_cache(
+            &name.into(),
+            crate::profile_cache::LIMIT_RESETS_FILE,
+            &newer,
+        );
+        (200, body.to_string())
+    });
+    let endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
+    crate::usage::codex_reset::set_codex_reset_list_origin_override(&base);
+    let state = resets_state(vec![claude]);
+    super::claude_resets_tick_at(&state, 1_900_000_000_000);
+    super::codex_resets_tick_at(&state, 1_900_000_000_000);
+    crate::usage::codex_reset::clear_codex_reset_list_origin_override();
+    drop(endpoints);
+    assert_eq!(server.join().unwrap().len(), 2);
+    for name in ["cla", "cx"] {
+        let stored = crate::profile_cache::load_profile_cache::<crate::usage::LimitResets>(
+            &name.into(),
+            crate::profile_cache::LIMIT_RESETS_FILE,
+        )
+        .unwrap();
+        assert_eq!(stored.usable, 0);
+        assert!(stored.fetched_at.is_some());
+    }
+}

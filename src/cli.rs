@@ -223,6 +223,9 @@ pub(crate) enum Command {
         profile: String,
         /// The id of the reset to spend, as the listing names it.
         id: Option<String>,
+        /// Bind a menu-bar check or confirmation to the login from status.json.
+        #[arg(long, hide = true)]
+        expect_reset_owner: Option<String>,
         /// List the account's resets and spend none, as with no id.
         #[arg(long, conflicts_with_all = ["yes", "id"])]
         list: bool,

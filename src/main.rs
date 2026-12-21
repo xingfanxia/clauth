@@ -397,8 +397,12 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Enable { profile } => cmd_enable(&profile),
         // `--list` conflicts with an id, so a listing reaches here with none.
         Command::LimitReset {
-            profile, id, yes, ..
-        } => cmd_limit_reset(&profile, id.as_deref(), yes),
+            profile,
+            id,
+            yes,
+            expect_reset_owner,
+            ..
+        } => cmd_limit_reset(&profile, id.as_deref(), yes, expect_reset_owner.as_deref()),
         Command::RollingToken { profile } => cmd_rolling_token(&profile),
         Command::Which { json, pid } => match pid {
             Some(pid) => which::run_pid(pid, json),
@@ -4620,15 +4624,16 @@ fn cmd_switch_codex(canonical: &str) -> Result<()> {
 /// irreversible, so a spend on a non-TTY stdin or stdout with no `--yes` is
 /// refused, and refused before any request leaves the machine; a listing
 /// never prompts.
-fn cmd_limit_reset(name: &str, id: Option<&str>, yes: bool) -> Result<()> {
+fn cmd_limit_reset(name: &str, id: Option<&str>, yes: bool, owner: Option<&str>) -> Result<()> {
     use std::io::IsTerminal as _;
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    limit_reset_with(
+    limit_reset_with_owner(
         name,
         id,
         yes,
         interactive,
         &usage::codex_reset::ResetUrls::live(),
+        owner,
         |prompt| {
             out!("{prompt} [y/N] ");
             let mut answer = String::new();
@@ -4636,6 +4641,18 @@ fn cmd_limit_reset(name: &str, id: Option<&str>, yes: bool) -> Result<()> {
             Ok(reauth_confirmed(&answer))
         },
     )
+}
+
+#[cfg(test)]
+fn limit_reset_with(
+    name: &str,
+    id: Option<&str>,
+    yes: bool,
+    interactive: bool,
+    urls: &usage::codex_reset::ResetUrls,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<()> {
+    limit_reset_with_owner(name, id, yes, interactive, urls, None, confirm)
 }
 
 /// [`cmd_limit_reset`] with the terminal check, the endpoints and the prompt
@@ -4647,12 +4664,13 @@ fn cmd_limit_reset(name: &str, id: Option<&str>, yes: bool) -> Result<()> {
 /// an already-used grant, whose line prints before the re-read. Reads the
 /// store as it stands: a stale token is reported, never refreshed from here,
 /// because the store has one writer and it is not this command.
-fn limit_reset_with(
+fn limit_reset_with_owner(
     name: &str,
     id: Option<&str>,
     yes: bool,
     interactive: bool,
     urls: &usage::codex_reset::ResetUrls,
+    owner: Option<&str>,
     confirm: impl FnOnce(&str) -> Result<bool>,
 ) -> Result<()> {
     // Resolution order: the claude roster first, as `delete` and `switch`
@@ -4661,6 +4679,7 @@ fn limit_reset_with(
     // account the spend lands on.
     let config = load_config()?;
     let mut surface = CliSpend {
+        owner,
         confirm: Some(confirm),
     };
     let spent = if let Some(canonical) = config.canonical_name(name) {
@@ -4670,11 +4689,16 @@ fn limit_reset_with(
         };
         if codex_profiles::CodexState::load().is_ok_and(|s| s.canonical_name(&canonical).is_some())
         {
+            if owner.is_some() {
+                anyhow::bail!(
+                    "two accounts share this name. Check the profile names before using a reset"
+                );
+            }
             outln!("{}", codex_collision_note(&canonical, "spends a reset on"));
         }
         match id {
             None => {
-                print_lines(limit_reset::list_claude(&config, profile, urls)?);
+                print_lines(limit_reset::list_claude(&config, profile, urls, owner)?);
                 return Ok(());
             }
             Some(id) => limit_reset::spend_claude(
@@ -4690,7 +4714,7 @@ fn limit_reset_with(
     } else if let Some(canonical) = codex_profiles::CodexState::load()?.canonical_name(name) {
         match id {
             None => {
-                print_lines(limit_reset::list_codex(&canonical, urls)?);
+                print_lines(limit_reset::list_codex(&canonical, urls, owner)?);
                 return Ok(());
             }
             Some(id) => {
@@ -4822,11 +4846,16 @@ fn print_lines(lines: Vec<String>) {
 /// outcome printed the moment the reply settles. The outcome lines drop on a
 /// closed reader rather than end the run, since the refresh after them is
 /// still owed.
-struct CliSpend<F> {
+struct CliSpend<'a, F> {
+    owner: Option<&'a str>,
     confirm: Option<F>,
 }
 
-impl<F: FnOnce(&str) -> Result<bool>> limit_reset::SpendSurface for CliSpend<F> {
+impl<F: FnOnce(&str) -> Result<bool>> limit_reset::SpendSurface for CliSpend<'_, F> {
+    fn expected_owner(&self) -> Option<&str> {
+        self.owner
+    }
+
     fn confirm(&mut self, prompt: &str) -> Result<bool> {
         match self.confirm.take() {
             Some(confirm) => confirm(prompt),

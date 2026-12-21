@@ -69,13 +69,29 @@ Full reference: **[the wiki](https://github.com/uwuclxdy/clauth/wiki)**.
 
 Everything above is upstream clauth. This fork ([`xingfanxia/clauth`](https://github.com/xingfanxia/clauth)) adds, on macOS:
 
-- **Codex accounts.** `clauth login <profile> --codex` captures the live `~/.codex/auth.json` (OpenAI Codex CLI) into a codex profile, `--codex --browser` mints a fresh codex login through codex's own PKCE flow, and `--new` refuses to touch an existing profile. `clauth <profile>` switches codex accounts with the same verb, `clauth start <codex-profile>` runs `codex` in that profile's isolated `CODEX_HOME`, and `clauth fallback add <codex-profile>` builds a codex auto-switch chain independent of the claude one. `clauth use-reset <codex-profile>` spends one of the account's banked usage-limit resets after a `[y/N]` (`--list` shows them and spends nothing), the same reset codex's own `/usage` menu offers. Design notes: `docs/codex-support/`.
+- **Codex accounts.** `clauth login <profile> --codex` captures the live `~/.codex/auth.json` (OpenAI Codex CLI) into a codex profile, `--codex --browser` mints a fresh codex login through codex's own PKCE flow, and `--new` refuses to touch an existing profile. `clauth <profile>` switches codex accounts with the same verb, `clauth start <codex-profile>` runs `codex` in that profile's isolated `CODEX_HOME`, and `clauth fallback add <codex-profile>` builds a codex auto-switch chain independent of the claude one. Design notes: `docs/codex-support/`.
 - **Injection proxy.** `clauth codex-proxy [--port N]` is an opt-in loopback proxy for codex (`clauth codex-proxy --print-config` prints the provider block to paste): it swaps in the selected account's identity, forwards to `chatgpt.com`, and on a 429 rotates to the next account and replays before codex sees a byte.
 - **`clauth doctor`.** A read-only health check of the daemon and the macOS wiring: `status.json` freshness and schema, the daemon lock, the control socket, the LaunchAgent, the binary's code signature, the Keychain write grant, the codex login and the proxy.
 - **Daemon control socket.** `~/.clauth/clauthd.sock` takes newline-delimited JSON, one command per connection: `snapshot`, `switch`, `refresh`, `fallback_add`, `fallback_remove`, `fallback_move`, `set_threshold`, `set_last_resort`, `set_member_weekly` (`null` clears), `set_check_weekly`, `set_check_scoped`, `set_wrap_off`, `set_weekly_threshold`, `rename`. Every command only enqueues, so `ok` means accepted; `status.json` shows it land.
 - **`tokens.json` feed.** Beside `status.json` the daemon publishes `~/.clauth/tokens.json`: machine-wide token counts and API-equivalent cost across every account, for the menu bar. No token values, no credentials.
 - **Fork-only `status.json` fields.** `harness`, `account_email`, the codex fields, the daemon's next-move `forecast`, `burn_aware` and the rest of the additive set are specified in [docs/ccsbar/DESIGN.md](docs/ccsbar/DESIGN.md), the contract the menu-bar clients ([ccsbar](https://github.com/xingfanxia/ccsbar), Pulse) read.
 - **No self-update.** The upstream updater is compiled out (`FORK_BUILD` in `src/update.rs`), so the signed self-updates above do not apply here: rebuild from source to upgrade. See [Install](#install).
+
+## Claude and Codex reset expiry
+
+`clauth list` shows the number of ready resets and the nearest known expiry
+in local time. For example, `1/2 resets ready` means you hold two and can use
+one now. Run `clauth limit-reset <profile> --list` to check the provider,
+refresh the account's cached inventory and see each reset's scope, status and
+expiry. Listing never uses a reset. Failed reads keep the previous inventory.
+A cached label marks an undated reading or one at least two hours old.
+The most recent Codex count and the list of expiry dates can have different
+check times.
+
+In ccsbar, hover over the badge or inspect the row for the exact expiry.
+Right-click **Check usage-limit resets…** to get a fresh list, including
+when the cached count is zero. The expiry of a banked reset is independent
+of the normal 5-hour or weekly window. Gemini reports window reset times.
 
 ## Gemini with Antigravity CLI
 

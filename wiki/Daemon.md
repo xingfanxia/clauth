@@ -198,6 +198,11 @@ Compare more than the modification time when you do. A daemon rewrites this file
       "no_five_hour_limit": false,
       "limit_resets": 2,
       "limit_resets_read_at": "2026-09-07T18:30:00+00:00",
+      "limit_resets_banked": 3,
+      "limit_reset_expires_at": "2026-12-10T15:59:00+00:00",
+      "limit_reset_scope": "7d fable",
+      "limit_reset_expiry_read_at": "2026-09-07T18:30:00+00:00",
+      "limit_reset_owner": null,
       "disabled": false,
       "plan_end": { "kind": "renews", "date": "2026-09-15" }
     },
@@ -230,6 +235,11 @@ Compare more than the modification time when you do. A daemon rewrites this file
       "no_five_hour_limit": false,
       "limit_resets": null,
       "limit_resets_read_at": null,
+      "limit_resets_banked": null,
+      "limit_reset_expires_at": null,
+      "limit_reset_scope": null,
+      "limit_reset_expiry_read_at": null,
+      "limit_reset_owner": null,
       "disabled": false,
       "plan_end": null
     }
@@ -298,8 +308,13 @@ Compare more than the modification time when you do. A daemon rewrites this file
 | `profiles[].extra_usage` | Additive (schema stays `2`; absent from an older writer ⇒ `null`). The legacy credit block as `{ "enabled": bool, "percent": float \| null }`, its `percent` the block's `utilization`; `null` without the block, `percent` `null` when unread. No dollar amount ever reaches the feed. |
 | `profiles[].credit_capped` | Additive `bool` (schema stays `2`; absent from an older writer ⇒ `false`). Derived cap verdict, `true` when either block is capped: `spend` with billing on is capped when both amounts read and `used >= limit`, otherwise when its `percent >= 100`; `extra_usage` with `is_enabled` on is capped when its `utilization >= 100`, else when both amounts read and `used_credits >= monthly_limit`. Nothing read is no cap. |
 | `profiles[].no_five_hour_limit` | This fork: additive `bool` (schema stays `2`; absent from an older writer ⇒ `false`). `true` when the account's plan has no 5-hour limit (the stored plan verdict the usage read leaves in `usage_cache.json`), read from the same place as the published auto-start queue slot: the daemon's live store, else the cache. `false` with no reading, and on codex and third-party entries. A reader hides the 5h row and its threshold on it. |
-| `profiles[].limit_resets` | Additive `integer \| null` (schema stays `2`; absent from an older writer ⇒ `null`). The usable banked usage-limit resets clauth last read: a Claude Code entry's from its hourly read or the re-read right after a limit-reset spend that used a reset or found one already used, a codex entry's from its usage poll. `null` = no reading, `0` = read as none; on a Claude Code entry the count is the resets left on every grant usable now whose id clauth sends. A Claude Code count is not dated by the entry's `fetched_at` or `stale`, which describe the usage cache; its own read date is `limit_resets_read_at`. It does not wait for the hourly read after such a spend: the CLI re-reads the account at once and lands what the hourly read would; a failed re-read drops a reading older than the send before it and keeps a newer one, and both the landing and the drop happen only while the stored login is unchanged. A spend no re-read caught (Claude Code's own, or a clauth spend whose re-read failed) shows once a usage poll sees a window's use fall before its reset: that brings the next read forward. |
-| `profiles[].limit_resets_read_at` | Additive ISO-8601 UTC `string \| null` (schema stays `2`; absent from an older writer ⇒ `null`). When the count beside it was read: a Claude Code entry's off its `limit_resets.json` read stamp, which is the last read that landed, so a failed or refused hourly read leaves it unchanged, while a failed re-read after a limit-reset spend can drop it with the count (see `limit_resets`); a codex entry's off its own `fetched_at`. `null` = no reading, or a Claude Code reading with no stamp or one stamped in the future. A read `0` is dated like any other. On a Claude Code entry `fetched_at` and `stale` describe the usage cache and never date this count. |
+| `profiles[].limit_resets` | Resets ready to use. Claude reads its grant inventory. Codex uses the newer of the usage poll and credit list. A successful explicit `clauth limit-reset <name> --list` can update either account. A failed list leaves the previous reading in place. A spend rechecks eligibility and refreshes the inventory after a settled change. |
+| `profiles[].limit_resets_banked` | Total held, including resets unavailable until a limit or cooldown. An unknown count is `null`, an observed zero is `0`. |
+| `profiles[].limit_reset_expires_at` | Earliest known UTC expiry among remaining resets. A missing or invalid date gives no deadline. This is distinct from the window's `resets_at`. |
+| `profiles[].limit_reset_scope` | Known Claude window names covered by the next grant, for example `7d fable`. No grant or credit IDs are published. |
+| `profiles[].limit_reset_expiry_read_at` | UTC timestamp of the inventory read behind the displayed expiry. The Codex count-only poll cannot update this timestamp. |
+| `profiles[].limit_reset_owner` | Optional opaque reference to the provider, profile and account. A menu client can pin its check and confirmation to this identity. It confers no authority to spend. |
+| `profiles[].limit_resets_read_at` | UTC timestamp of the count. An absent reading or a Claude reading without a valid stamp has no date. Usage freshness alone cannot establish the age of the reset inventory. |
 | `profiles[].disabled` | Additive `bool` (schema stays `2`; absent from an older writer ⇒ `false`). `true` on a user-disabled account (`clauth disable`) that is listed anyway: the active account, or any such account under `--all` or `?all=1`. Always `false` on a codex entry. |
 | `profiles[].plan_end` | Additive (schema stays `2`; absent from an older writer ⇒ `null`). When the plan ends or renews, as `{ "kind": "ends" \| "renews", "date": "YYYY-MM-DD" }`, a local calendar day. `ends` is the profile's `plan_ends`, still `ends` with the same date once that day has passed: compare it to your own today. `renews` is the next billing day off `plan_renews`, carried forward a month at a time; it shows over a past `plan_ends` only when `plan_renews` is the later date, and never while the account's last `/profile` reading says its plan is canceled or refused. Both dates are yours, from the profile's `config.toml` ([Configuration](Configuration#configtoml)): no endpoint clauth reads names either. `null` when no date applies, and always on a codex entry. |
 | `profiles[]` membership | A user-disabled account (`clauth disable`) is excluded from `profiles[]` by default. The active profile is always present regardless of its own disabled flag, so `active_profile` never names a profile missing from `profiles[]`, and `profiles[].disabled` is what marks it. Every codex profile is always present (a codex profile cannot be disabled), after the Claude Code entries; on a codex entry `auto_start` is `false`, `auto_start_queue`, `bell_threshold`, `third_party`, `spend` and `extra_usage` are `null`, `credit_capped`, `no_five_hour_limit` (this fork) and `disabled` are `false`, and `windows[]` carries the `5h` and `7d` rows its usage poll filled. |

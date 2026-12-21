@@ -83,6 +83,7 @@ struct Row {
     org_refused: bool,
     /// The entry's distrusted-reading flag, rendered as `(stale)`.
     stale: bool,
+    reset_summary: Option<String>,
     /// Labels for dead credentials the user must act on. Two sources that
     /// can both fire on one hybrid (an OAuth pair plus a provider endpoint):
     /// `auth_status: "broken"` (the OAuth credential is dead — re-auth) and
@@ -170,6 +171,7 @@ impl Row {
             canceled: profile.is_some_and(crate::profile_json::is_canceled_cached),
             org_refused: profile.is_some_and(crate::profile_json::is_org_refused_cached),
             stale: entry.stale,
+            reset_summary: reset_summary(entry),
             usage_login: [
                 (entry.auth_status.as_str() == "broken").then_some("login expired"),
                 profile
@@ -218,11 +220,57 @@ impl Row {
                 states.push(l);
             }
         }
+        if let Some(summary) = self.reset_summary.as_deref() {
+            states.push(summary);
+        }
         if states.is_empty() {
             return String::new();
         }
         format!(" ({})", states.join(", "))
     }
+}
+
+/// Same inventory as the menu bar, without a network request. Show the
+/// local time of the first known expiry, not the account's next window.
+fn reset_summary(entry: &ProfileEntry) -> Option<String> {
+    let usable = entry.limit_resets?;
+    let held = entry.limit_resets_banked.unwrap_or(usable);
+    if held == 0 {
+        return None;
+    }
+    let count = if usable == held {
+        held.to_string()
+    } else {
+        format!("{usable}/{held}")
+    };
+    let now = crate::usage::now_epoch_secs();
+    let stale = |stamp: Option<&str>| {
+        stamp
+            .and_then(crate::usage::iso_to_epoch_secs)
+            .is_none_or(|at| !(0..7200).contains(&now.saturating_sub(at)))
+    };
+    let mut label = format!(
+        "{count} {} ready",
+        if held == 1 { "reset" } else { "resets" }
+    );
+    if stale(entry.limit_resets_read_at.as_deref())
+        || (entry.limit_reset_expires_at.is_some()
+            && stale(entry.limit_reset_expiry_read_at.as_deref()))
+    {
+        label = format!("cached: {label}");
+    }
+    if let Some(deadline) = entry.limit_reset_expires_at.as_deref() {
+        label.push_str(if held == 1 {
+            ", expires "
+        } else {
+            ", next expiry "
+        });
+        label.push_str(&crate::usage::codex_reset::minute_stamp(deadline));
+    }
+    if let Some(scope) = entry.limit_reset_scope.as_deref() {
+        label.push_str(&format!(" [{scope}]"));
+    }
+    Some(label)
 }
 
 /// The `utilization_pct` of the window labeled `label`, formatted via
