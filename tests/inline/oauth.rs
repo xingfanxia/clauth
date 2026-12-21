@@ -3141,6 +3141,10 @@ fn kick_emits_cc_message_wire_shape() {
     use std::io::Write;
     use std::net::TcpListener;
 
+    // Exercise a host without Claude Code. Version lookup may also
+    // consult the native install under the test home on macOS.
+    let home = crate::testutil::HomeSandbox::new();
+    let _path = crate::testutil::EnvPin::new(&home, &[("PATH", Some(home.home().as_os_str()))]);
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
@@ -3269,6 +3273,10 @@ fn kick_429_surfaces_limiter_metadata() {
     use std::io::Write;
     use std::net::TcpListener;
 
+    // Exercise a host without Claude Code. Version lookup may also
+    // consult the native install under the test home on macOS.
+    let home = crate::testutil::HomeSandbox::new();
+    let _path = crate::testutil::EnvPin::new(&home, &[("PATH", Some(home.home().as_os_str()))]);
     let reset = crate::usage::now_epoch_secs() + 100_000;
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();

@@ -2829,6 +2829,10 @@ fn header_value<'a>(req: &'a str, name: &str) -> Option<&'a str> {
 
 #[test]
 fn get_json_emits_cc_per_client_wire_headers() {
+    // Exercise a host without Claude Code. Version lookup may also
+    // consult the native install under the test home on macOS.
+    let home = crate::testutil::HomeSandbox::new();
+    let _path = crate::testutil::EnvPin::new(&home, &[("PATH", Some(home.home().as_os_str()))]);
     // /usage: the claude-cli client.
     let usage = capture_get_json_headers(AuthClient::Usage, "/api/oauth/usage");
     assert!(
