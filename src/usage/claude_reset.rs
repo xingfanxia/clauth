@@ -201,8 +201,14 @@ struct CedarEmberBody {
 
 impl CedarEmberBody {
     /// The block, or the empty status when the server sent none.
-    fn into_status(self) -> ResetStatus {
-        self.cedar_ember.unwrap_or_default()
+    fn into_status(self) -> Result<ResetStatus, ResetCallError> {
+        let status = self.cedar_ember.unwrap_or_default();
+        // A client that cannot see the grants knows nothing about their
+        // count. Never replace a known list with a dated zero on this reply.
+        if status.ineligible_reason.as_deref() == Some("surface") {
+            return Err(ResetCallError::UnsupportedSurface);
+        }
+        Ok(status)
     }
 }
 
@@ -212,8 +218,8 @@ impl CedarEmberBody {
 #[cfg(test)]
 pub(crate) fn read_status(body: &str) -> Result<ResetStatus, ResetCallError> {
     serde_json::from_str::<CedarEmberBody>(body)
-        .map(CedarEmberBody::into_status)
         .map_err(|_| ResetCallError::Parse)
+        .and_then(CedarEmberBody::into_status)
 }
 
 /// GET the account's reset grants. Spends nothing.
@@ -239,7 +245,7 @@ pub(crate) fn read_status_hinted_at(
         .build()
         .call(),
     )
-    .map(CedarEmberBody::into_status)
+    .and_then(|body| body.into_status().map_err(|error| (error, None)))
 }
 
 /// The reading a banked-reset status lands on disk: the usable count, the
@@ -737,6 +743,9 @@ pub(crate) fn refresh_read_failure(name: &str, err: &ResetCallError, drop: Refre
         ResetCallError::Unauthorized => "Anthropic rejected the stored access token".to_string(),
         ResetCallError::Status(status) => format!("Anthropic answered with HTTP {status}"),
         ResetCallError::Transport => "could not reach Anthropic".to_string(),
+        ResetCallError::UnsupportedSurface => {
+            "Anthropic withheld the reset list from this client".to_string()
+        }
         ResetCallError::Parse => "Anthropic answered in a shape clauth does not read".to_string(),
     };
     let after = match drop {

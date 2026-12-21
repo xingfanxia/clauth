@@ -13151,13 +13151,19 @@ mod unsaved_login_delete_question {
 
 #[test]
 fn limit_reset_claude_list_preserves_cache_on_failure_login_change_or_newer_read() {
-    for scenario in ["limited", "relogin", "concurrent"] {
+    for scenario in ["limited", "surface", "relogin", "concurrent"] {
         let _home = crate::testutil::HomeSandbox::new();
         seed_claude_reset_profiles();
         crate::testutil::write_claude_limit_resets("cl2", 7, &[], None, 1);
         let (addr, handle) = crate::testutil::serve_endpoints_raw(1, move |_, _| {
             match scenario {
                 "limited" => return (429, "rate limited".to_owned()),
+                "surface" => {
+                    return (
+                        200,
+                        r#"{"cedar_ember":{"ineligible_reason":"surface","grants":[]}}"#.to_owned(),
+                    );
+                }
                 "relogin" => {
                     let mut p = crate::profile::load_profile(&"cl2".into()).unwrap();
                     p.credentials

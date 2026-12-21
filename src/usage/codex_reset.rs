@@ -317,6 +317,8 @@ pub(crate) enum ResetCallError {
     Transport,
     /// A 2xx whose body is not the documented shape.
     Parse,
+    /// A valid usage response that explicitly withholds this client's inventory.
+    UnsupportedSurface,
 }
 
 /// Whether an error settles the spend's outcome, so its pending record is
@@ -919,6 +921,10 @@ pub(crate) fn read_failure(name: &str, err: &ResetCallError, voice: &FailureVoic
             "could not reach {} to {} '{name}'; no reset was used",
             voice.provider, voice.read_phrase
         ),
+        ResetCallError::UnsupportedSurface => format!(
+            "{} did not provide the reset list for '{name}' to this client. Check the CLI installation. No reset was used",
+            voice.provider
+        ),
         ResetCallError::Parse => format!(
             "{} answered {} for '{name}' in a shape clauth does not read; no reset was used",
             voice.provider, voice.read_noun
@@ -977,13 +983,13 @@ pub(crate) fn spend_failure(
              gone through; {}",
             re_send_hint(sent_at_ms)
         ),
-        ResetCallError::Parse if re_send => format!(
+        ResetCallError::Parse | ResetCallError::UnsupportedSurface if re_send => format!(
             "{} answered the re-sent reset request for '{name}' in a shape clauth does not \
              read; {EARLIER_OUTCOME_OPEN}; {}",
             voice.provider,
             re_send_hint(sent_at_ms)
         ),
-        ResetCallError::Parse => format!(
+        ResetCallError::Parse | ResetCallError::UnsupportedSurface => format!(
             "{} answered the reset request for '{name}' in a shape clauth does not read, \
              so the reset may or may not have gone through; {}",
             voice.provider,
@@ -1038,6 +1044,9 @@ pub(crate) fn refresh_read_failure(
         ResetCallError::Unauthorized => "codex rejected the stored access token".to_string(),
         ResetCallError::Status(status) => format!("codex answered with HTTP {status}"),
         ResetCallError::Transport => "could not reach codex".to_string(),
+        ResetCallError::UnsupportedSurface => {
+            "codex withheld the reset list from this client".to_string()
+        }
         ResetCallError::Parse => "codex answered in a shape clauth does not read".to_string(),
     };
     let after = match drop {

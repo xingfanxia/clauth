@@ -5568,6 +5568,7 @@ fn log_resets_failure(
         (ResetCallError::Status(status), ResetsNext::Hour) => format!("got HTTP {status}"),
         (ResetCallError::Transport, _) => "got no answer".to_string(),
         (ResetCallError::Parse, _) => "answered in a shape clauth does not read".to_string(),
+        (ResetCallError::UnsupportedSurface, _) => "was unavailable to this client".to_string(),
     };
     logline!(
         "clauth: '{name}': the limit reset read {what}; next read in {}s",
@@ -9387,9 +9388,10 @@ impl ResetsNext {
                 retry_after,
                 climbs: false,
             },
-            ResetCallError::Unauthorized | ResetCallError::Status(_) | ResetCallError::Parse => {
-                Self::Hour
-            }
+            ResetCallError::Unauthorized
+            | ResetCallError::Status(_)
+            | ResetCallError::Parse
+            | ResetCallError::UnsupportedSurface => Self::Hour,
         }
     }
 }

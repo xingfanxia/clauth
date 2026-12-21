@@ -1133,3 +1133,27 @@ fn a_dead_trees_copy_is_neither_wired_nor_recorded() {
         "home is still wired"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cc_version_finds_native_install_in_a_launch_agent_and_prefers_path() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = HomeSandbox::new();
+    let launch = home.home().join("system-bin");
+    let native = home.home().join(".local/bin");
+    let _path = crate::testutil::EnvPin::new(&home, &[("PATH", Some(launch.as_os_str()))]);
+    assert_eq!(cc_version(), None);
+    for (dir, version) in [(&native, "1.2.3"), (&launch, "4.5.6")] {
+        fs::create_dir_all(dir).expect("bin dir");
+        let bin = dir.join("claude");
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\ntest \"$1\" = --version || exit 1\necho '{version} (Claude Code)'\n"
+            ),
+        )
+        .expect("stub");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).expect("mode");
+        assert_eq!(cc_version(), Some(format!("{version} (Claude Code)")));
+    }
+}

@@ -44131,3 +44131,24 @@ fn a_late_hourly_reset_read_keeps_the_newer_claude_and_codex_inventory() {
         assert!(stored.fetched_at.is_some());
     }
 }
+
+#[test]
+fn a_surface_refusal_does_not_publish_a_false_zero_over_claude_resets() {
+    let home = crate::testutil::HomeSandbox::new();
+    let p = save_unanchored_login("work", "test-only");
+    crate::testutil::register_names(&["work"]);
+    crate::testutil::write_claude_limit_resets("work", 1, &[], None, 1);
+    let (base, server) = crate::testutil::serve_endpoints_raw(1, |_, _| {
+        (
+            200,
+            r#"{"cedar_ember":{"eligible":false,"ineligible_reason":"surface","grants":[]}}"#
+                .to_owned(),
+        )
+    });
+    let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
+    let state = resets_state(vec![p]);
+    super::claude_resets_tick_at(&state, 1_900_000_000_000);
+    assert_eq!(server.join().unwrap().len(), 1);
+    let cached = crate::profile_cache::claude_limit_resets_reading(&"work".into()).unwrap();
+    assert_eq!((cached.usable, cached.fetched_at), (1, Some(1)));
+}

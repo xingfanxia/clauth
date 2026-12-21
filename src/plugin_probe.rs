@@ -282,13 +282,25 @@ fn parse_discover_reply(line: &str) -> McpProbe {
 /// `claude --version`, trimmed to its first line. `None` when the binary is
 /// missing or the call fails — the row then reports "unknown".
 pub(crate) fn cc_version() -> Option<String> {
-    let output = crate::runtime::claude_command()
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let probe = |mut command: Command| {
+        command
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+    };
+    let output = probe(crate::runtime::claude_command());
+    // Finder and launchd often omit the native Claude Code install directory
+    // from PATH. Use the same installed CLI as a shell, preserving PATH priority.
+    #[cfg(target_os = "macos")]
+    let output = match output {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            probe(Command::new(home_dir().ok()?.join(".local/bin/claude")))
+        }
+        other => other,
+    };
+    let output = output.ok()?;
     if !output.status.success() {
         return None;
     }
